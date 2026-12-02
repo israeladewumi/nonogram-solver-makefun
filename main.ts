@@ -39,7 +39,9 @@ const cntF = new Float64Array((MAXK + 1) * (MAXL + 1));
 const cntB = new Float64Array((MAXK + 1) * (MAXL + 2));
 
 // Exact line solve: writes forced values into out[0..L); false on contradiction.
+let solveGen = 0;
 function solveLine(cells: Int8Array, L: number, clue: number[], out: Int8Array): boolean {
+  solveGen++;
   const k = clue.length;
   for (let i = 0; i < L; i++) {
     const c = cells[i]!;
@@ -993,6 +995,14 @@ class Cdcl {
   learnt: number[] = [];
   reasonNogood: Int32Array;
   nogoodQhead = 0;
+  tablesEntry: LineEntry | null = null;
+  tablesGen = -1;
+  litsCached: number[] = [];
+  lbdStamp: Int32Array;
+  lbdGen = 0;
+  minInOut: Uint8Array;
+  minSeen2: Uint8Array;
+  antsScratch: number[] = [];
   activity: Float64Array;
   polarity: Int8Array;
   heap: number[] = [];
@@ -1021,6 +1031,9 @@ class Cdcl {
     this.reasonLitsCache = new Array<(number[] | null)>(N + 1).fill(null);
     this.belief = belief;
     this.reasonNogood = new Int32Array(N).fill(-1);
+    this.lbdStamp = new Int32Array(N + 1);
+    this.minInOut = new Uint8Array(N);
+    this.minSeen2 = new Uint8Array(N);
     this.activity = new Float64Array(N);
     this.polarity = new Int8Array(N);
     this.inHeap = new Uint8Array(N);
@@ -1066,7 +1079,11 @@ class Cdcl {
   entryTables(entry: LineEntry): void {
     const L = entry.pat.length;
     setCur(entry.pat, L, this.s.lineClues[entry.line]!);
-    solveLineE(entry.pat, L, this.s.lineClues[entry.line]!, new Int8Array(L));
+    if (this.tablesEntry !== entry || this.tablesGen !== solveGen) {
+      solveLineE(entry.pat, L, this.s.lineClues[entry.line]!, new Int8Array(L));
+      this.tablesEntry = entry;
+      this.tablesGen = solveGen;
+    }
     if (!entry.memoF) {
       const kk = this.s.lineClues[entry.line]!.length;
       entry.memoF = new Array<(number[] | null)>((kk + 1) * (L + 1)).fill(null);
@@ -1094,11 +1111,19 @@ class Cdcl {
     return r;
   }
 
-  recordReason(tp: number, antecedents: number[]): void {
+  recordReason1(tp: number, a: number): void {
     this.reasonEntry[tp] = null;
     this.reasonStart[tp] = this.reasonData.length;
-    this.reasonLen[tp] = antecedents.length;
-    for (const a of antecedents) this.reasonData.push(a);
+    this.reasonLen[tp] = 1;
+    this.reasonData.push(a);
+  }
+
+  // Record antecedent cells lits[from..to) >> 1 without building a temp array.
+  recordReasonLits(tp: number, lits: number[], from: number, to: number): void {
+    this.reasonEntry[tp] = null;
+    this.reasonStart[tp] = this.reasonData.length;
+    this.reasonLen[tp] = to - from;
+    for (let t = from; t < to; t++) this.reasonData.push(lits[t]! >> 1);
   }
 
   // Returns null, or a conflict descriptor.
@@ -1159,7 +1184,7 @@ class Cdcl {
           if (!s.setCell(vc, (q & 1) === 0 ? FIL : EMP)) { this.nogoodQhead = s.trailLen; return { binLits: [falseLit, q] }; }
           this.level[vc] = this.decisionLevel;
           this.trailPosOf[vc] = tp;
-          this.recordReason(tp, [falseLit >> 1]);
+          this.recordReason1(tp, falseLit >> 1);
         }
       }
       const ws = this.watchers[falseLit]!;
@@ -1205,9 +1230,7 @@ class Cdcl {
         this.level[vc] = this.decisionLevel;
         this.trailPosOf[vc] = tp;
         this.reasonNogood[vc] = ci;
-        const ants: number[] = [];
-        for (let t = 1; t < ln; t++) ants.push(this.cData[st + t]! >> 1);
-        this.recordReason(tp, ants);
+        this.recordReasonLits(tp, this.cData, st + 1, st + ln);
       }
       ws.length = j;
     }
@@ -1280,15 +1303,20 @@ class Cdcl {
     }
   }
 
+  // Antecedent cells for the implication at trail position tp. Returns a scratch
+  // array reused by the next call; callers must consume it immediately.
   reasonAntecedents(tp: number): number[] {
+    const ants = this.antsScratch;
+    ants.length = 0;
     const entry = this.reasonEntry[tp];
     if (entry) {
       const idx = this.s.lineCells[entry.line]!;
-      return this.entryCellReason(entry, this.reasonPos[tp]!).map((pos) => idx[pos]!);
+      const r = this.entryCellReason(entry, this.reasonPos[tp]!);
+      for (const pos of r) ants.push(idx[pos]!);
+      return ants;
     }
     const st = this.reasonStart[tp]!;
     const ln = this.reasonLen[tp]!;
-    const ants: number[] = [];
     for (let t = 0; t < ln; t++) ants.push(this.reasonData[st + t]!);
     return ants;
   }
@@ -1300,6 +1328,7 @@ class Cdcl {
     const lits = [this.litTrue(cell)];
     for (const a of this.reasonAntecedents(tp)) lits.push(this.litTrue(a) ^ 1);
     this.reasonLitsCache[tp] = lits;
+    this.litsCached.push(tp);
     return lits;
   }
 
@@ -1324,7 +1353,9 @@ class Cdcl {
     let idx = s.trailLen - 1;
     let pathC = 0;
     let p = -1;
-    const lbdSet = new Set<number>();
+    if (this.lbdGen > 1_000_000_000) { this.lbdStamp.fill(0); this.lbdGen = 0; }
+    const lbdGen = ++this.lbdGen;
+    let lbd = 0;
     do {
       for (let t = p === -1 ? 0 : 1; t < conflLits.length; t++) {
         const q = conflLits[t]!;
@@ -1332,7 +1363,7 @@ class Cdcl {
         if (!this.seen[v] && this.level[v]! > 0) {
           this.varBump(v);
           this.seen[v] = 1;
-          lbdSet.add(this.level[v]!);
+          if (this.lbdStamp[this.level[v]!] !== lbdGen) { this.lbdStamp[this.level[v]!] = lbdGen; lbd++; }
           if (this.level[v]! >= curLevel) pathC++;
           else out.push(q);
         }
@@ -1348,9 +1379,9 @@ class Cdcl {
     out[0] = this.litTrue(p) ^ 1;
     for (const l of out) this.seen[l >> 1] = 0;
     // recursive minimization
-    const inOut = new Uint8Array(this.N);
+    const inOut = this.minInOut;
+    const seen2 = this.minSeen2;
     for (const l of out) inOut[l >> 1] = 1;
-    const seen2 = new Uint8Array(this.N);
     const redundant = (lit0: number): boolean => {
       const stack = [lit0];
       const touched: number[] = [];
@@ -1374,7 +1405,8 @@ class Cdcl {
     };
     const minimized = [out[0]!];
     for (let i = 1; i < out.length; i++) if (!redundant(out[i]!)) minimized.push(out[i]!);
-    return { lits: minimized, lbd: lbdSet.size };
+    for (const l of out) inOut[l >> 1] = 0;
+    return { lits: minimized, lbd };
   }
 
   cancelUntil(lvl: number): void {
@@ -1389,7 +1421,14 @@ class Cdcl {
       this.reasonNogood[cell] = -1;
     }
     s.undo(target);
-    for (let i = target; i <= this.N; i++) this.reasonLitsCache[i] = null;
+    const lc = this.litsCached;
+    let w = 0;
+    for (let i = 0; i < lc.length; i++) {
+      const tp = lc[i]!;
+      if (tp >= target) this.reasonLitsCache[tp] = null;
+      else lc[w++] = tp;
+    }
+    lc.length = w;
     this.nogoodQhead = s.trailLen;
     this.trailLim.length = lvl;
     this.decisionLevel = lvl;
@@ -1438,9 +1477,7 @@ class Cdcl {
         this.level[vc] = this.decisionLevel;
         this.trailPosOf[vc] = tp;
         this.reasonNogood[vc] = ci;
-        const ants: number[] = [];
-        for (let t = 1; t < lits.length; t++) ants.push(lits[t]! >> 1);
-        this.recordReason(tp, ants);
+        this.recordReasonLits(tp, lits, 1, lits.length);
         if (this.sinceReduce >= 1000 && this.learnt.length > 3000) { this.reduceDB(); this.sinceReduce = 0; }
         this.lbdWindow.push(lbd);
         this.lbdWindowSum += lbd;
@@ -1534,9 +1571,7 @@ class Cdcl {
         this.level[vc] = 0;
         this.trailPosOf[vc] = tp;
         this.reasonNogood[vc] = ci;
-        const ants: number[] = [];
-        for (let t = 1; t < lits.length; t++) ants.push(lits[t]! >> 1);
-        this.recordReason(tp, ants);
+        this.recordReasonLits(tp, lits, 1, lits.length);
         conflict = this.propagateAll();
         if (conflict) return 'unsat';
         if (s.unkCount === 0) return s.verify() ? 'solved' : 'unsat';
@@ -1561,9 +1596,7 @@ class Cdcl {
         this.level[vc] = 0;
         this.trailPosOf[vc] = tp;
         this.reasonNogood[vc] = ci;
-        const ants: number[] = [];
-        for (let t = 1; t < lits.length; t++) ants.push(lits[t]! >> 1);
-        this.recordReason(tp, ants);
+        this.recordReasonLits(tp, lits, 1, lits.length);
         conflict = this.propagateAll();
         if (conflict) return 'unsat';
         if (s.unkCount === 0) return s.verify() ? 'solved' : 'unsat';
@@ -1797,7 +1830,9 @@ let totalWork = 0;
 let active = order.slice();
 while (active.length && totalWork < GLOBAL_WORK) {
   const next: string[] = [];
-  for (const id of active) {
+  for (let ai = 0; ai < active.length; ai++) {
+    const id = active[ai]!;
+    if (totalWork >= GLOBAL_WORK) { for (let aj = ai; aj < active.length; aj++) next.push(active[aj]!); break; }
     const ps = solvers.get(id)!;
     const before = ps.s.work;
     const done = ps.step(80_000);
@@ -1808,7 +1843,6 @@ while (active.length && totalWork < GLOBAL_WORK) {
     } else {
       next.push(id);
     }
-    if (totalWork >= GLOBAL_WORK) break;
   }
   active = next;
 }
