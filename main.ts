@@ -650,7 +650,7 @@ function bpLineMarginals(s: Solver, line: number, cav: Float64Array, out: Float6
     const g = s.grid[idx[i]!]!;
     if (g === FIL) { bpW1[i] = 1; bpW0[i] = 0; }
     else if (g === EMP) { bpW1[i] = 0; bpW0[i] = 1; }
-    else { const pr = 1 / (1 + Math.exp(-cav[i]!)); bpW1[i] = pr; bpW0[i] = 1 - pr; }
+    else { const pr = Math.min(1 - 1e-9, Math.max(1e-9, 1 / (1 + Math.exp(-cav[i]!)))); bpW1[i] = pr; bpW0[i] = 1 - pr; }
   }
   const W1 = L + 1;
   const W2 = L + 2;
@@ -720,17 +720,27 @@ function bpLineMarginals(s: Solver, line: number, cav: Float64Array, out: Float6
 
 // Run BP on solver s (its grid holds fixed cells). Returns beliefs (log-odds per cell) or null on contradiction.
 // Work is charged to s.work (2 per line marginal). Iterates until maxDelta < 1e-4 or the work cap is hit.
-function bpBeliefs(s: Solver, workCap: number, maxIters: number, damp: number, initMsg?: Float64Array): Float64Array | null {
+function bpBeliefs(s: Solver, workCap: number, maxIters: number, damp: number, gamma = 0, noiseSeed = 0): Float64Array | null {
   const p = s.p;
   const N = p.w * p.h;
   const msgR = new Float64Array(N);
   const msgC = new Float64Array(N);
-  if (initMsg) { msgR.set(initMsg); }
+  const ext = new Float64Array(N);
+  if (noiseSeed !== 0) {
+    const rng = makeRng(noiseSeed);
+    for (let c = 0; c < N; c++) { msgR[c] = (rng() * 2 - 1) * 1.5; msgC[c] = (rng() * 2 - 1) * 1.5; }
+  }
+  const rowDirty = new Uint8Array(p.h).fill(1);
+  const colDirty = new Uint8Array(p.w).fill(1);
+  let lastSat = -1;
+  let staleChecks = 0;
   for (let iter = 0; iter < maxIters; iter++) {
     let maxDelta = 0;
     for (let y = 0; y < p.h; y++) {
+      if (!rowDirty[y]) continue;
+      rowDirty[y] = 0;
       const idx = s.lineCells[y]!;
-      for (let i = 0; i < p.w; i++) bpCav[i] = msgC[idx[i]!]!;
+      for (let i = 0; i < p.w; i++) bpCav[i] = msgC[idx[i]!]! + ext[idx[i]!]!;
       s.work += 2;
       if (!bpLineMarginals(s, y, bpCav, bpMarg)) return null;
       for (let i = 0; i < p.w; i++) {
@@ -739,16 +749,21 @@ function bpBeliefs(s: Solver, workCap: number, maxIters: number, damp: number, i
         const pr = Math.min(0.999999, Math.max(1e-6, bpMarg[i]!));
         const nm = Math.log(pr / (1 - pr)) - bpCav[i]!;
         const d = nm - msgR[c]!;
-        msgR[c] = msgR[c]! + damp * d;
-        if (Math.abs(d) > maxDelta) maxDelta = Math.abs(d);
+        if (d !== 0) {
+          msgR[c] = msgR[c]! + damp * d;
+          if (Math.abs(d) > 1e-9) colDirty[c % p.w] = 1;
+          if (Math.abs(d) > maxDelta) maxDelta = Math.abs(d);
+        }
       }
       if (s.work > workCap) break;
     }
     if (s.work > workCap) break;
     for (let x = 0; x < p.w; x++) {
+      if (!colDirty[x]) continue;
+      colDirty[x] = 0;
       const line = p.h + x;
       const idx = s.lineCells[line]!;
-      for (let i = 0; i < p.h; i++) bpCav[i] = msgR[idx[i]!]!;
+      for (let i = 0; i < p.h; i++) bpCav[i] = msgR[idx[i]!]! + ext[idx[i]!]!;
       s.work += 2;
       if (!bpLineMarginals(s, line, bpCav, bpMarg)) return null;
       for (let i = 0; i < p.h; i++) {
@@ -757,16 +772,44 @@ function bpBeliefs(s: Solver, workCap: number, maxIters: number, damp: number, i
         const pr = Math.min(0.999999, Math.max(1e-6, bpMarg[i]!));
         const nm = Math.log(pr / (1 - pr)) - bpCav[i]!;
         const d = nm - msgC[c]!;
-        msgC[c] = msgC[c]! + damp * d;
-        if (Math.abs(d) > maxDelta) maxDelta = Math.abs(d);
+        if (d !== 0) {
+          msgC[c] = msgC[c]! + damp * d;
+          if (Math.abs(d) > 1e-9) rowDirty[Math.floor(c / p.w)] = 1;
+          if (Math.abs(d) > maxDelta) maxDelta = Math.abs(d);
+        }
       }
       if (s.work > workCap) break;
     }
-    if (maxDelta < 2e-3) break;
+    if (gamma > 0) {
+      const g = gamma * Math.min(1, iter / 80);
+      for (let c = 0; c < N; c++) {
+        if (s.grid[c] !== UNK) continue;
+        const b = msgR[c]! + msgC[c]! + ext[c]!;
+        ext[c] = Math.max(-6, Math.min(6, ext[c]! + g * Math.tanh(b / 2)));
+      }
+    }
+    if (maxDelta < 2e-3 && gamma === 0) break;
     if (s.work > workCap) break;
+    if (iter >= 150 && iter % 25 === 24) {
+      // Early stop when the rounded grid stops satisfying more lines.
+      let sat = 0;
+      for (let l = 0; l < s.nLines; l++) {
+        const idx = s.lineCells[l]!;
+        const L = s.lineLens[l]!;
+        const cells = new Int8Array(L);
+        for (let i = 0; i < L; i++) {
+          const c = idx[i]!;
+          cells[i] = s.grid[c] !== UNK ? s.grid[c]! : msgR[c]! + msgC[c]! + ext[c]! >= 0 ? FIL : EMP;
+        }
+        if (s.lineFits(cells, L, s.lineClues[l]!)) sat++;
+      }
+      s.work += s.nLines;
+      if (sat <= lastSat) { staleChecks++; if (staleChecks >= 3) break; }
+      else { staleChecks = 0; lastSat = sat; }
+    }
   }
   const belief = new Float64Array(N);
-  for (let c = 0; c < N; c++) belief[c] = msgR[c]! + msgC[c]!;
+  for (let c = 0; c < N; c++) belief[c] = msgR[c]! + msgC[c]! + ext[c]!;
   return belief;
 }
 
@@ -940,6 +983,13 @@ class Cdcl {
   cDeleted: number[] = [];
   cData: number[] = [];
   watchers: number[][];
+  binWatch: number[][];
+  reasonLitsCache: (number[] | null)[];
+  belief: Float64Array;
+  lbdWindow: number[] = [];
+  lbdWindowSum = 0;
+  lbdGlobalSum = 0;
+  lastProbe = 0;
   learnt: number[] = [];
   reasonNogood: Int32Array;
   nogoodQhead = 0;
@@ -967,6 +1017,9 @@ class Cdcl {
     this.level = new Int32Array(N);
     this.trailPosOf = new Int32Array(N).fill(-1);
     this.watchers = Array.from({ length: N * 2 }, () => []);
+    this.binWatch = Array.from({ length: N * 2 }, () => []);
+    this.reasonLitsCache = new Array<(number[] | null)>(N + 1).fill(null);
+    this.belief = belief;
     this.reasonNogood = new Int32Array(N).fill(-1);
     this.activity = new Float64Array(N);
     this.polarity = new Int8Array(N);
@@ -1084,16 +1137,31 @@ class Cdcl {
     this.cLbd.push(lbd);
     this.cDeleted.push(0);
     for (const l of lits) this.cData.push(l);
-    if (lits.length >= 2) { this.watchers[lits[0]!]!.push(ci); this.watchers[lits[1]!]!.push(ci); }
+    if (lits.length === 2) { this.binWatch[lits[0]!]!.push(lits[1]!); this.binWatch[lits[1]!]!.push(lits[0]!); }
+    else if (lits.length > 2) { this.watchers[lits[0]!]!.push(ci); this.watchers[lits[1]!]!.push(ci); }
     this.learnt.push(ci);
     return ci;
   }
 
-  nogoodPropagate(): { nogood: number } | null {
+  nogoodPropagate(): { nogood: number } | { binLits: number[] } | null {
     const s = this.s;
     while (this.nogoodQhead < s.trailLen) {
       const cell = s.trail[this.nogoodQhead++]!;
       const falseLit = this.litTrue(cell) ^ 1;
+      const bw = this.binWatch[falseLit]!;
+      for (let bi = 0; bi < bw.length; bi++) {
+        const q = bw[bi]!;
+        const val = this.litVal(q);
+        if (val === -1) { this.nogoodQhead = s.trailLen; return { binLits: [falseLit, q] }; }
+        if (val === 0) {
+          const vc = q >> 1;
+          const tp = s.trailLen;
+          if (!s.setCell(vc, (q & 1) === 0 ? FIL : EMP)) { this.nogoodQhead = s.trailLen; return { binLits: [falseLit, q] }; }
+          this.level[vc] = this.decisionLevel;
+          this.trailPosOf[vc] = tp;
+          this.recordReason(tp, [falseLit >> 1]);
+        }
+      }
       const ws = this.watchers[falseLit]!;
       let i = 0;
       let j = 0;
@@ -1146,7 +1214,7 @@ class Cdcl {
     return null;
   }
 
-  propagateAll(): { contraEntry: LineEntry; contraPos?: number } | { nogood: number } | null {
+  propagateAll(): { contraEntry: LineEntry; contraPos?: number } | { nogood: number } | { binLits: number[] } | null {
     while (true) {
       const c1 = this.linePropagate();
       if (c1) return c1;
@@ -1226,16 +1294,21 @@ class Cdcl {
   }
 
   reasonClauseLits(tp: number): number[] {
+    const cached = this.reasonLitsCache[tp];
+    if (cached) return cached;
     const cell = this.s.trail[tp]!;
     const lits = [this.litTrue(cell)];
     for (const a of this.reasonAntecedents(tp)) lits.push(this.litTrue(a) ^ 1);
+    this.reasonLitsCache[tp] = lits;
     return lits;
   }
 
-  analyze(conflict: { contraEntry: LineEntry; contraPos?: number } | { nogood: number }): { lits: number[]; lbd: number } {
+  analyze(conflict: { contraEntry: LineEntry; contraPos?: number } | { nogood: number } | { binLits: number[] }): { lits: number[]; lbd: number } {
     const s = this.s;
     let conflLits: number[];
-    if ('nogood' in conflict) {
+    if ('binLits' in conflict) {
+      conflLits = conflict.binLits.slice();
+    } else if ('nogood' in conflict) {
       const st = this.cStart[conflict.nogood]!;
       conflLits = this.cData.slice(st, st + this.cLen[conflict.nogood]!);
     } else {
@@ -1316,6 +1389,7 @@ class Cdcl {
       this.reasonNogood[cell] = -1;
     }
     s.undo(target);
+    for (let i = target; i <= this.N; i++) this.reasonLitsCache[i] = null;
     this.nogoodQhead = s.trailLen;
     this.trailLim.length = lvl;
     this.decisionLevel = lvl;
@@ -1368,11 +1442,23 @@ class Cdcl {
         for (let t = 1; t < lits.length; t++) ants.push(lits[t]! >> 1);
         this.recordReason(tp, ants);
         if (this.sinceReduce >= 1000 && this.learnt.length > 3000) { this.reduceDB(); this.sinceReduce = 0; }
-        const budget = LUBY[this.restarts % LUBY.length]! * 100;
-        if (this.conflicts - this.lastRestart >= budget) {
-          this.cancelUntil(0);
-          this.restarts++;
-          this.lastRestart = this.conflicts;
+        this.lbdWindow.push(lbd);
+        this.lbdWindowSum += lbd;
+        this.lbdGlobalSum += lbd;
+        if (this.lbdWindow.length > 100) this.lbdWindowSum -= this.lbdWindow.shift()!;
+        if (this.lbdWindow.length >= 100 && this.conflicts - this.lastRestart >= 100) {
+          const recentAvg = this.lbdWindowSum / this.lbdWindow.length;
+          const globalAvg = this.lbdGlobalSum / Math.max(1, this.conflicts);
+          if (recentAvg > 1.15 * globalAvg) {
+            this.cancelUntil(0);
+            this.restarts++;
+            this.lastRestart = this.conflicts;
+            if (this.conflicts - this.lastProbe >= 3000 && s.work < workCap) {
+              this.lastProbe = this.conflicts;
+              const pr = this.probePhase(250, workCap);
+              if (pr !== 'stuck') return pr;
+            }
+          }
         }
       } else {
         if (s.unkCount === 0) return s.verify() ? 'solved' : 'unsat';
@@ -1414,12 +1500,109 @@ class Cdcl {
     return true;
   }
 
+  // Failed-literal probing at level 0 on the most uncertain cells. Returns 'solved' | 'unsat' | 'stuck'.
+  probePhase(maxProbes: number, workCap: number): string {
+    const s = this.s;
+    if (this.decisionLevel !== 0) this.cancelUntil(0);
+    let conflict = this.propagateAll();
+    if (conflict) {
+      if (this.decisionLevel === 0) return 'unsat';
+    }
+    const cand: number[] = [];
+    for (let c = 0; c < this.N; c++) if (s.grid[c] === UNK) cand.push(c);
+    cand.sort((a, b) => Math.abs(this.belief[a]!) - Math.abs(this.belief[b]!));
+    let probes = 0;
+    for (const cell of cand) {
+      if (probes >= maxProbes || s.work >= workCap) break;
+      if (s.grid[cell] !== UNK) continue;
+      probes++;
+      s.work += 4;
+      // trial FIL
+      this.decide(cell, FIL);
+      conflict = this.propagateAll();
+      let filChanges: Map<number, number> | null = null;
+      if (conflict) {
+        this.conflicts++;
+        s.work += 30;
+        const { lits, lbd } = this.analyze(conflict);
+        this.varInc *= 1.0526;
+        this.cancelUntil(0);
+        const ci = this.addNogood(lits, lbd);
+        const vc = lits[0]! >> 1;
+        const tp = s.trailLen;
+        if (!s.setCell(vc, (lits[0]! & 1) === 0 ? FIL : EMP)) return 'unsat';
+        this.level[vc] = 0;
+        this.trailPosOf[vc] = tp;
+        this.reasonNogood[vc] = ci;
+        const ants: number[] = [];
+        for (let t = 1; t < lits.length; t++) ants.push(lits[t]! >> 1);
+        this.recordReason(tp, ants);
+        conflict = this.propagateAll();
+        if (conflict) return 'unsat';
+        if (s.unkCount === 0) return s.verify() ? 'solved' : 'unsat';
+        continue;
+      }
+      filChanges = new Map();
+      for (let t = this.trailLim[0]!; t < s.trailLen; t++) { const c2 = s.trail[t]!; filChanges.set(c2, s.grid[c2]!); }
+      this.cancelUntil(0);
+      // trial EMP
+      this.decide(cell, EMP);
+      conflict = this.propagateAll();
+      if (conflict) {
+        this.conflicts++;
+        s.work += 30;
+        const { lits, lbd } = this.analyze(conflict);
+        this.varInc *= 1.0526;
+        this.cancelUntil(0);
+        const ci = this.addNogood(lits, lbd);
+        const vc = lits[0]! >> 1;
+        const tp = s.trailLen;
+        if (!s.setCell(vc, (lits[0]! & 1) === 0 ? FIL : EMP)) return 'unsat';
+        this.level[vc] = 0;
+        this.trailPosOf[vc] = tp;
+        this.reasonNogood[vc] = ci;
+        const ants: number[] = [];
+        for (let t = 1; t < lits.length; t++) ants.push(lits[t]! >> 1);
+        this.recordReason(tp, ants);
+        conflict = this.propagateAll();
+        if (conflict) return 'unsat';
+        if (s.unkCount === 0) return s.verify() ? 'solved' : 'unsat';
+        continue;
+      }
+      // intersection: cells set identically in both trials are implied facts
+      const inter: [number, number][] = [];
+      for (let t = this.trailLim[0]!; t < s.trailLen; t++) {
+        const c2 = s.trail[t]!;
+        if (filChanges.has(c2) && filChanges.get(c2) === s.grid[c2]) inter.push([c2, s.grid[c2]!]);
+      }
+      this.cancelUntil(0);
+      for (const [c2, v] of inter) {
+        if (s.grid[c2] !== UNK) continue;
+        const tp = s.trailLen;
+        if (!s.setCell(c2, v)) return 'unsat';
+        this.level[c2] = 0;
+        this.trailPosOf[c2] = tp;
+        this.reasonStart[tp] = -1;
+        this.reasonLen[tp] = 0;
+        this.reasonEntry[tp] = null;
+      }
+      if (inter.length) {
+        conflict = this.propagateAll();
+        if (conflict) return 'unsat';
+        if (s.unkCount === 0) return s.verify() ? 'solved' : 'unsat';
+      }
+    }
+    return 'stuck';
+  }
+
   // Re-seed phases/activity from new beliefs (keeps learnt clauses and current decisions).
   reseed(belief: Float64Array): void {
+    this.belief = belief;
     for (let c = 0; c < this.N; c++) {
       if (this.s.grid[c] === UNK) {
-        this.polarity[c] = belief[c]! >= 0 ? 1 : -1;
-        this.activity[c] = 1 + Math.abs(belief[c]!);
+        if (Math.abs(belief[c]!) > 1.5) this.polarity[c] = belief[c]! >= 0 ? 1 : -1;
+        const seeded = 1 + Math.abs(belief[c]!);
+        if (seeded > this.activity[c]!) this.activity[c] = seeded;
       }
     }
     this.heap.length = 0;
@@ -1428,76 +1611,158 @@ class Cdcl {
   }
 }
 
-function solvePuzzle(p: Puzzle, budget: number): { grid: Int8Array; solved: boolean; work: number } {
-  const s = new Solver(p);
-  s.enqueueAll();
-  let r = s.propagate();
-  if (r === 'contradiction') return { grid: s.grid, solved: false, work: s.work };
-  if (s.unkCount === 0) return { grid: s.grid, solved: s.verify(), work: s.work };
-  const area = p.w * p.h;
-  // Phase 1: belief propagation -> phases for CDCL.
-  const bpCap = Math.min(budget * 0.25, s.work + area * 16);
-  let belief = bpBeliefs(s, bpCap, 260, 0.5);
-  if (belief === null) return { grid: s.grid, solved: false, work: s.work };
-  // Cheap win: BP rounding already a solution?
-  {
-    const probeGrid = new Int8Array(p.w * p.h);
-    for (let c = 0; c < probeGrid.length; c++) probeGrid[c] = s.grid[c] !== UNK ? s.grid[c]! : belief[c]! >= 0 ? FIL : EMP;
-    const saved = s.grid.slice();
-    s.grid.set(probeGrid);
-    const ok = s.verify();
-    s.grid.set(saved);
-    if (ok) return { grid: probeGrid, solved: true, work: s.work };
+// Resumable per-puzzle solver: step() advances one phase slice so the set-level
+// scheduler can round-robin work across puzzles without repeating finished work.
+class PuzzleSolver {
+  p: Puzzle;
+  s: Solver;
+  cdcl: Cdcl | null = null;
+  belief: Float64Array | null = null;
+  phase = 0;
+  phaseWork = 0;
+  decRound = 0;
+  dfsRestart = 0;
+  rootCp = 0;
+  done = false;
+  solved = false;
+
+  constructor(p: Puzzle) {
+    this.p = p;
+    this.s = new Solver(p);
+    this.s.enqueueAll();
   }
-  // Phase 2: CDCL with BP phases; decimation rounds re-run BP on the residual.
-  const cdcl = new Cdcl(s, belief);
-  let status = cdcl.run(Math.min(budget, s.work + budget * 0.45));
-  if (status === 'solved') return { grid: s.grid, solved: true, work: s.work };
-  if (status === 'unsat') return { grid: s.grid, solved: false, work: s.work };
-  for (let round = 0; round < 3 && s.work < budget * 0.8; round++) {
-    // Decimate: decide the most confident unknown cells at their belief values.
-    const cand: number[] = [];
-    for (let c = 0; c < p.w * p.h; c++) if (s.grid[c] === UNK) cand.push(c);
-    if (!cand.length) break;
-    cand.sort((a, b) => Math.abs(belief![b]!) - Math.abs(belief![a]!));
-    const fixN = Math.min(cand.length, Math.max(20, Math.floor(cand.length * 0.08)));
-    for (let i = 0; i < fixN; i++) {
-      const c = cand[i]!;
-      cdcl.decide(c, belief![c]! >= 0 ? FIL : EMP);
-    }
-    status = cdcl.run(Math.min(budget, s.work + budget * 0.2));
-    if (status === 'solved') return { grid: s.grid, solved: true, work: s.work };
-    if (status === 'unsat') break;
-    if (s.work >= budget * 0.8) break;
-    // Re-run BP on the residual (decided cells count as fixed) and re-seed phases.
-    const nb = bpBeliefs(s, Math.min(budget * 0.85, s.work + area * 12), 220, round === 1 ? 0.35 : 0.5);
-    if (nb === null) break;
-    belief = nb;
-    cdcl.reseed(belief);
-    status = cdcl.run(Math.min(budget, s.work + budget * 0.2));
-    if (status === 'solved') return { grid: s.grid, solved: true, work: s.work };
-    if (status === 'unsat') break;
-  }
-  // Phase 3: probing + DFS fallback with the remaining budget.
-  if (s.work < budget) {
-    cdcl.cancelUntil(0);
-    r = probe(s, Math.min(budget, s.work + budget * 0.15), 600, Infinity);
-    if (r === 'solved') return { grid: s.grid, solved: true, work: s.work };
-    if (r !== 'contradiction') {
-      const rootCp = s.checkpoint();
-      for (let restart = 0; restart < LUBY.length && s.work < budget; restart++) {
-        s.undo(rootCp);
-        r = dfs(s, budget, LUBY[restart]! * 256, restart === 0 ? 1 : 0, restart > 0);
-        if (r === 'solved') return { grid: s.grid, solved: true, work: s.work };
-        if (r === 'contradiction') break;
+
+  // Advance by roughly sliceWork work units. Returns true when finished (solved or failed).
+  step(sliceWork: number): boolean {
+    const s = this.s;
+    const p = this.p;
+    const area = p.w * p.h;
+    const sliceEnd = s.work + sliceWork;
+    while (!this.done) {
+      if (this.phase === 0) {
+        const r = s.propagate();
+        if (r === 'contradiction') { this.done = true; break; }
+        if (s.unkCount === 0) { this.solved = s.verify(); this.done = true; break; }
+        this.phase = 1;
+      } else if (this.phase === 1) {
+        this.belief = bpBeliefs(s, s.work + area * 16, 400, 0.5, 0, 0);
+        if (this.belief === null) { this.done = true; break; }
+        // Cheap win: BP rounding already a solution?
+        const probeGrid = new Int8Array(p.w * p.h);
+        for (let c = 0; c < probeGrid.length; c++) probeGrid[c] = s.grid[c] !== UNK ? s.grid[c]! : this.belief[c]! >= 0 ? FIL : EMP;
+        const saved = s.grid.slice();
+        s.grid.set(probeGrid);
+        const ok = s.verify();
+        s.grid.set(saved);
+        if (ok) { s.grid.set(probeGrid); this.solved = true; this.done = true; break; }
+        this.cdcl = new Cdcl(s, this.belief);
+        this.phase = 2;
+        this.phaseWork = 0;
+      } else if (this.phase === 2) {
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, 180_000 - this.phaseWork));
+        const before = s.work;
+        const status = this.cdcl!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { this.solved = true; this.done = true; break; }
+        if (status === 'unsat') { this.done = true; break; }
+        if (this.phaseWork >= 180_000) { this.phase = 3; this.phaseWork = 0; }
+        break;
+      } else if (this.phase === 3) {
+        // Reinforced BP variant.
+        this.cdcl!.cancelUntil(0);
+        const nb = bpBeliefs(s, s.work + area * 16, 400, 0.5, 0.03, 7);
+        if (nb !== null) { this.belief = nb; this.cdcl!.reseed(nb); }
+        this.phase = 4;
+        this.phaseWork = 0;
+      } else if (this.phase === 4) {
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, 160_000 - this.phaseWork));
+        const before = s.work;
+        const status = this.cdcl!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { this.solved = true; this.done = true; break; }
+        if (status === 'unsat') { this.done = true; break; }
+        if (this.phaseWork >= 160_000) { this.phase = 5; this.phaseWork = 0; this.decRound = 0; }
+        break;
+      } else if (this.phase === 5) {
+        // Decimation rounds.
+        if (this.decRound >= 3) { this.phase = 6; this.phaseWork = 0; continue; }
+        const cand: number[] = [];
+        for (let c = 0; c < p.w * p.h; c++) if (s.grid[c] === UNK) cand.push(c);
+        if (!cand.length) { this.phase = 6; continue; }
+        cand.sort((a, b) => Math.abs(this.belief![b]!) - Math.abs(this.belief![a]!));
+        const fixN = Math.min(cand.length, Math.max(20, Math.floor(cand.length * 0.08)));
+        for (let i = 0; i < fixN; i++) {
+          const c = cand[i]!;
+          this.cdcl!.decide(c, this.belief![c]! >= 0 ? FIL : EMP);
+        }
+        let status = this.cdcl!.run(Math.min(sliceEnd, s.work + 60_000));
+        if (status === 'solved') { this.solved = true; this.done = true; break; }
+        if (status === 'unsat') { this.done = true; break; }
+        const nb = bpBeliefs(s, s.work + area * 12, 300, this.decRound === 1 ? 0.35 : 0.5, this.decRound === 2 ? 0.02 : 0, this.decRound === 2 ? 999 : 0);
+        if (nb === null) { this.phase = 6; this.phaseWork = 0; break; }
+        this.belief = nb;
+        this.cdcl!.reseed(nb);
+        status = this.cdcl!.run(Math.min(sliceEnd, s.work + 60_000));
+        if (status === 'solved') { this.solved = true; this.done = true; break; }
+        if (status === 'unsat') { this.done = true; break; }
+        this.decRound++;
+        break;
+      } else if (this.phase === 6) {
+        // Noise-init BP variant.
+        this.cdcl!.cancelUntil(0);
+        const nb = bpBeliefs(s, s.work + area * 14, 350, 0.5, 0.02, 12345);
+        if (nb !== null) { this.belief = nb; this.cdcl!.reseed(nb); }
+        this.phase = 7;
+        this.phaseWork = 0;
+      } else if (this.phase === 7) {
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, 160_000 - this.phaseWork));
+        const before = s.work;
+        const status = this.cdcl!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { this.solved = true; this.done = true; break; }
+        if (status === 'unsat') { this.done = true; break; }
+        if (this.phaseWork >= 160_000) { this.phase = 8; this.phaseWork = 0; }
+        break;
+      } else if (this.phase === 8) {
+        // Probing + DFS fallback.
+        this.cdcl!.cancelUntil(0);
+        const r = probe(s, Math.min(sliceEnd, s.work + 60_000), 600, Infinity);
+        if (r === 'solved') { this.solved = true; this.done = true; break; }
+        this.rootCp = s.checkpoint();
+        this.dfsRestart = 0;
+        this.phase = 9;
+      } else if (this.phase === 9) {
+        if (this.dfsRestart >= LUBY.length) { this.phase = 10; continue; }
+        s.undo(this.rootCp);
+        const r = dfs(s, sliceEnd, LUBY[this.dfsRestart]! * 256, this.dfsRestart === 0 ? 1 : 0, this.dfsRestart > 0);
+        this.dfsRestart++;
+        if (r === 'solved') { this.solved = true; this.done = true; break; }
+        if (r === 'contradiction') { this.phase = 10; continue; }
+        break;
+      } else {
+        // Best effort fill by belief sign.
+        if (this.belief) {
+          for (let c = 0; c < p.w * p.h; c++) if (s.grid[c] === UNK) s.grid[c] = this.belief[c]! >= 0 ? FIL : EMP;
+        }
+        this.solved = s.verify();
+        this.done = true;
+        break;
       }
     }
+    return this.done;
   }
-  // Best effort: fill unknowns by BP belief sign.
-  if (belief) {
-    for (let c = 0; c < p.w * p.h; c++) if (s.grid[c] === UNK) s.grid[c] = belief[c]! >= 0 ? FIL : EMP;
+}
+
+function solvePuzzle(p: Puzzle, budget: number): { grid: Int8Array; solved: boolean; work: number } {
+  const ps = new PuzzleSolver(p);
+  while (!ps.step(80_000)) {
+    if (ps.s.work >= budget) break;
   }
-  return { grid: s.grid, solved: s.verify(), work: s.work };
+  if (!ps.done && ps.belief) {
+    for (let c = 0; c < p.w * p.h; c++) if (ps.s.grid[c] === UNK) ps.s.grid[c] = ps.belief[c]! >= 0 ? FIL : EMP;
+    ps.solved = ps.s.verify();
+  }
+  return { grid: ps.s.grid, solved: ps.solved, work: ps.s.work };
 }
 
 function gridText(p: Puzzle, grid: Int8Array): string {
@@ -1520,41 +1785,40 @@ for (const id of ids) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(p, new Int8Array(p.w * p.h)));
 }
-const GLOBAL_WORK = 1_200_000;
-function tierBudget(p: Puzzle): number {
-  const area = p.w * p.h;
-  if (area <= 900) return 80_000;
-  if (area <= 2600) return 200_000;
-  return 350_000;
-}
-const unsolved: string[] = [];
-let totalWork = 0;
+const GLOBAL_WORK = 1_100_000;
+const solvers = new Map<string, PuzzleSolver>();
+for (const id of ids) solvers.set(id, new PuzzleSolver(puzzles.get(id)!));
 const order = ids.slice().sort((a, b) => {
   const pa = puzzles.get(a)!;
   const pb = puzzles.get(b)!;
   return pa.w * pa.h - pb.w * pb.h;
 });
-for (const id of order) {
-  const p = puzzles.get(id)!;
-  const remaining = GLOBAL_WORK - totalWork;
-  const budget = Math.max(20_000, Math.min(tierBudget(p), remaining));
-  const { grid, solved, work } = solvePuzzle(p, budget);
-  totalWork += work;
-  writeFileSync(join(O, id, 'solution.txt'), gridText(p, grid));
-  console.error(`${id} ${p.w}x${p.h} solved=${solved} work=${Math.round(work)}`);
-  if (!solved) unsolved.push(id);
-}
-if (unsolved.length) {
-  const totalArea = unsolved.reduce((acc, id) => acc + puzzles.get(id)!.w * puzzles.get(id)!.h, 0);
-  for (const id of unsolved) {
-    const p = puzzles.get(id)!;
-    const remaining = GLOBAL_WORK - totalWork;
-    if (remaining <= 0) break;
-    const budget = Math.max(20_000, Math.floor((remaining * p.w * p.h) / totalArea));
-    const { grid, solved, work } = solvePuzzle(p, budget);
-    totalWork += work;
-    if (solved) writeFileSync(join(O, id, 'solution.txt'), gridText(p, grid));
-    console.error(`${id} phase2 solved=${solved} work=${Math.round(work)}`);
+let totalWork = 0;
+let active = order.slice();
+while (active.length && totalWork < GLOBAL_WORK) {
+  const next: string[] = [];
+  for (const id of active) {
+    const ps = solvers.get(id)!;
+    const before = ps.s.work;
+    const done = ps.step(80_000);
+    totalWork += ps.s.work - before;
+    if (done) {
+      writeFileSync(join(O, id, 'solution.txt'), gridText(ps.p, ps.s.grid));
+      console.error(`${id} ${ps.p.w}x${ps.p.h} solved=${ps.solved} work=${Math.round(ps.s.work)}`);
+    } else {
+      next.push(id);
+    }
+    if (totalWork >= GLOBAL_WORK) break;
   }
+  active = next;
+}
+for (const id of active) {
+  const ps = solvers.get(id)!;
+  if (ps.belief) {
+    for (let c = 0; c < ps.p.w * ps.p.h; c++) if (ps.s.grid[c] === UNK) ps.s.grid[c] = ps.belief[c]! >= 0 ? FIL : EMP;
+    ps.solved = ps.s.verify();
+  }
+  writeFileSync(join(O, id, 'solution.txt'), gridText(ps.p, ps.s.grid));
+  console.error(`${id} ${ps.p.w}x${ps.p.h} solved=${ps.solved} work=${Math.round(ps.s.work)} (budget exhausted)`);
 }
 console.error(`total work=${Math.round(totalWork)}`);
