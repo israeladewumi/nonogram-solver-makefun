@@ -1725,6 +1725,61 @@ function lineMinFlips(cells: Int8Array, L: number, clue: number[]): number {
   return prev[L]!;
 }
 
+// Min-flip pattern for a line: writes the closest clue-satisfying pattern into out,
+// respecting fixed cells (INF cost for forbidden values).
+const patDP = new Float64Array((MAXK + 1) * (MAXL + 1));
+const patCostF = new Float64Array(MAXL + 1);
+const patCostE = new Float64Array(MAXL + 1);
+function linePattern(cells: Int8Array, fixed: Int8Array, L: number, clue: number[], out: Int8Array): number {
+  const k = clue.length;
+  const INF = 1e6;
+  for (let i = 0; i < L; i++) {
+    const f = fixed[i]!;
+    patCostF[i + 1] = patCostF[i]! + (f !== UNK ? (f === FIL ? 0 : INF) : cells[i] === FIL ? 0 : 1);
+    patCostE[i + 1] = patCostE[i]! + (f !== UNK ? (f === EMP ? 0 : INF) : cells[i] === EMP ? 0 : 1);
+  }
+  const W = L + 1;
+  for (let i = 0; i <= L; i++) patDP[i] = patCostE[i]!;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1]!;
+    const base = j * W;
+    const pb = (j - 1) * W;
+    patDP[base] = INF;
+    for (let i = 1; i <= L; i++) {
+      let v = patDP[base + i - 1]! + (patCostE[i]! - patCostE[i - 1]!);
+      const st = i - len;
+      if (st >= 0) {
+        const blockCost = patCostF[i]! - patCostF[st]!;
+        if (j === 1) v = Math.min(v, patDP[st]! + blockCost);
+        else if (st >= 1) v = Math.min(v, patDP[pb + st - 1]! + (patCostE[st]! - patCostE[st - 1]!) + blockCost);
+      }
+      patDP[base + i] = v;
+    }
+  }
+  let j = k;
+  let i = L;
+  while (j > 0) {
+    const len = clue[j - 1]!;
+    const base = j * W;
+    const pb = (j - 1) * W;
+    const st = i - len;
+    let placed = false;
+    if (st >= 0) {
+      const blockCost = patCostF[i]! - patCostF[st]!;
+      const cand = j === 1 ? patDP[st]! + blockCost : st >= 1 ? patDP[pb + st - 1]! + (patCostE[st]! - patCostE[st - 1]!) + blockCost : INF;
+      if (cand === patDP[base + i]) {
+        for (let t = st; t < i; t++) out[t] = FIL;
+        if (j > 1) { out[st - 1] = EMP; i = st - 1; } else i = st;
+        j--;
+        placed = true;
+      }
+    }
+    if (!placed) { out[i - 1] = EMP; i--; }
+  }
+  while (i > 0) { out[i - 1] = EMP; i--; }
+  return patDP[k * W + L]!;
+}
+
 class LocalSearch {
   s: Solver;
   belief: Float64Array;
@@ -1737,6 +1792,10 @@ class LocalSearch {
   move = 0;
   sinceImprove = 0;
   restarts = 0;
+  strong = false;
+  temp = 0.7;
+  patOut = new Int8Array(MAXL);
+  patFixed = new Int8Array(MAXL);
   viol: number[] = [];
 
   constructor(s: Solver, belief: Float64Array) {
@@ -1871,7 +1930,7 @@ class LocalSearch {
       cands.push({ c, delta, score });
     }
     cands.sort((a, b) => a.score - b.score);
-    for (const { c: a, delta: da } of cands.slice(0, 5)) {
+    for (const { c: a, delta: da } of cands.slice(0, 3)) {
       this.applyFlip(a);
       const bf = this.bestFlipIn([line, s.cellRow[a]!, s.cellCol[a]!], true);
       if (bf && da + bf[1] < 0) {
@@ -1883,9 +1942,42 @@ class LocalSearch {
     return false;
   }
 
+  syncFixed(): void {
+    const s = this.s;
+    let changed = false;
+    for (let c = 0; c < s.p.w * s.p.h; c++) {
+      if (s.grid[c] !== UNK && this.cur[c] !== s.grid[c]) { this.cur[c] = s.grid[c]!; changed = true; }
+    }
+    if (changed) {
+      this.total = 0;
+      for (let l = 0; l < s.nLines; l++) { this.lineCost[l] = this.lineCostOf(l); this.total += this.lineCost[l]!; }
+      if (this.total < this.best) { this.best = this.total; this.bestAssign.set(this.cur); }
+    }
+  }
+
+  lineRepair(line: number): boolean {
+    const s = this.s;
+    const idx = s.lineCells[line]!;
+    const L = s.lineLens[line]!;
+    for (let i = 0; i < L; i++) { lsCells[i] = this.cur[idx[i]!]!; this.patFixed[i] = s.grid[idx[i]!]!; }
+    s.work += 2;
+    linePattern(lsCells, this.patFixed, L, s.lineClues[line]!, this.patOut);
+    const flips: number[] = [];
+    for (let i = 0; i < L; i++) if (this.patOut[i] !== this.cur[idx[i]!]) flips.push(idx[i]!);
+    if (!flips.length) return false;
+    const before = this.total;
+    for (const c of flips) this.applyFlip(c);
+    const delta = this.total - before;
+    if (delta <= 0) return true;
+    if (s.rng() < Math.exp(-delta / this.temp)) return true;
+    for (const c of flips) this.applyFlip(c);
+    return false;
+  }
+
   // Run until solved or workCap. Returns 'solved' | 'stuck'.
   run(workCap: number): string {
     const s = this.s;
+    this.syncFixed();
     if (this.total === 0 && this.checkSolved()) return 'solved';
     while (s.work < workCap) {
       this.move++;
@@ -1894,7 +1986,9 @@ class LocalSearch {
       if (!this.viol.length) { if (this.checkSolved()) return 'solved'; continue; }
       const line = this.viol[Math.floor(s.rng() * this.viol.length)]!;
       let moved = false;
-      if (s.rng() < 0.08) {
+      if (this.strong && this.sinceImprove > 150 && s.rng() < 0.4 && this.lineRepair(line)) {
+        moved = true;
+      } else if (s.rng() < 0.08) {
         const idx = s.lineCells[line]!;
         const L = s.lineLens[line]!;
         const cands: number[] = [];
@@ -1905,7 +1999,10 @@ class LocalSearch {
       } else {
         const bf = this.bestFlipIn([line], false) ?? this.bestFlipIn([line], true);
         if (!bf) return 'stuck';
-        if (bf[1] > 0 && this.tryPair(line)) {
+        if (bf[1] > 0 && this.sinceImprove > 40 && this.tryPair(line)) {
+          moved = true;
+        } else if (this.strong && bf[1] > 0 && s.rng() < Math.exp(-bf[1] / this.temp)) {
+          this.applyFlip(bf[0]);
           moved = true;
         } else {
           this.applyFlip(bf[0]);
@@ -1914,15 +2011,20 @@ class LocalSearch {
       }
       if (!moved) return 'stuck';
       if (this.total === 0 && this.checkSolved()) return 'solved';
+      if (this.strong) this.temp = Math.max(0.15, this.temp * 0.9995);
       if (this.total < this.best) {
         this.best = this.total;
         this.bestAssign.set(this.cur);
         this.sinceImprove = 0;
       } else if (++this.sinceImprove > 1500) {
+        this.temp = 0.7;
         this.restarts++;
         if (this.restarts % 3 !== 0) this.perturb(2 + (this.restarts % 5));
         else this.resetFromBelief(0.03);
       }
+      // Early hand-off: LS near a solution but polishing slowly -> let CDCL finish;
+      // LS stalled far from a solution -> let CDCL try while LS resumes later.
+      if ((this.best <= 4 && this.sinceImprove > 250) || (this.best <= 2 && this.sinceImprove > 120) || (this.best > 14 && this.sinceImprove > 900)) return 'early';
     }
     return 'stuck';
   }
