@@ -236,6 +236,8 @@ class Solver {
   queue: Int32Array;
   qHead = 0;
   qTail = 0;
+  qCount = 0;
+  qCap = 0;
   inQueue: Uint8Array;
   work = 0;
   unkCount: number;
@@ -263,7 +265,8 @@ class Solver {
     this.grid = new Int8Array(N);
     this.trail = new Int32Array(N * 2 + 16);
     this.nLines = h + w;
-    this.queue = new Int32Array(this.nLines * 2 + 16);
+    this.qCap = this.nLines + 2;
+    this.queue = new Int32Array(this.qCap);
     this.inQueue = new Uint8Array(this.nLines);
     this.unkCount = N;
     this.lineUnk = new Int32Array(this.nLines);
@@ -302,7 +305,9 @@ class Solver {
   enqueue(line: number): void {
     if (!this.inQueue[line]) {
       this.inQueue[line] = 1;
-      this.queue[this.qTail++] = line;
+      this.queue[this.qTail] = line;
+      this.qTail = (this.qTail + 1) % this.qCap;
+      this.qCount++;
     }
   }
   enqueueAll(): void { for (let i = 0; i < this.nLines; i++) this.enqueue(i); }
@@ -330,6 +335,7 @@ class Solver {
     }
     this.qHead = 0;
     this.qTail = 0;
+    this.qCount = 0;
     this.inQueue.fill(0);
   }
   // Cached line solve for `line` using scratchIn (already filled). Returns ok; output in scratchOut.
@@ -356,8 +362,10 @@ class Solver {
   }
   // Propagate queued lines. workCap: stop early with 'capped' once work exceeds it (trial use).
   propagate(workCap: number = Infinity): string {
-    while (this.qHead < this.qTail) {
-      const line = this.queue[this.qHead++]!;
+    while (this.qCount > 0) {
+      const line = this.queue[this.qHead]!;
+      this.qHead = (this.qHead + 1) % this.qCap;
+      this.qCount--;
       this.inQueue[line] = 0;
       if (this.lineUnk[line] === 0) {
         const idx = this.lineCells[line]!;
@@ -378,8 +386,6 @@ class Solver {
       }
       if (this.work > workCap) return 'capped';
     }
-    this.qHead = 0;
-    this.qTail = 0;
     return 'ok';
   }
   lineFits(cells: Int8Array, L: number, clue: number[]): boolean {
@@ -623,41 +629,875 @@ function dfs(s: Solver, workBudget: number, nodeBudget: number, probeDepth: numb
 
 const LUBY = [1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, 1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, 16];
 
+// ---- Belief propagation (weighted line DP marginals) ----
+const bpF = new Float64Array((MAXK + 1) * (MAXL + 1));
+const bpB = new Float64Array((MAXK + 1) * (MAXL + 2));
+const bpW1 = new Float64Array(MAXL);
+const bpW0 = new Float64Array(MAXL);
+const bpPre1 = new Float64Array(MAXL + 1);
+const bpPre0 = new Float64Array(MAXL + 1);
+const bpCav = new Float64Array(MAXL);
+const bpMarg = new Float64Array(MAXL);
+
+// Weighted marginals for one line. cav[i] = cavity log-odds for cell i. fixed cells via s.grid (0 = free).
+// Returns false if the line has zero total weight (contradiction under fixed cells).
+function bpLineMarginals(s: Solver, line: number, cav: Float64Array, out: Float64Array): boolean {
+  const idx = s.lineCells[line]!;
+  const L = s.lineLens[line]!;
+  const clue = s.lineClues[line]!;
+  const k = clue.length;
+  for (let i = 0; i < L; i++) {
+    const g = s.grid[idx[i]!]!;
+    if (g === FIL) { bpW1[i] = 1; bpW0[i] = 0; }
+    else if (g === EMP) { bpW1[i] = 0; bpW0[i] = 1; }
+    else { const pr = 1 / (1 + Math.exp(-cav[i]!)); bpW1[i] = pr; bpW0[i] = 1 - pr; }
+  }
+  const W1 = L + 1;
+  const W2 = L + 2;
+  // prefix products of w0 (for F[0] / B[k] chains) computed cumulatively below.
+  bpF[0] = 1;
+  for (let i = 1; i <= L; i++) bpF[i] = bpF[i - 1]! * bpW0[i - 1]!;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1]!;
+    const base = j * W1;
+    const pb = (j - 1) * W1;
+    bpF[base] = 0;
+    // sliding block weight: bw(i) = prod w1[i-len..i)
+    let bw = 1;
+    for (let i = 1; i <= L; i++) {
+      let v = bpF[base + i - 1]! * bpW0[i - 1]!;
+      const st = i - len;
+      if (st >= 0) {
+        if (st === 0 || bpW1[st - 1] === 0 || bw === 0) { bw = 1; for (let t = st; t < i; t++) bw *= bpW1[t]!; }
+        else bw = bw * bpW1[i - 1]! / bpW1[st - 1]!;
+        if (j === 1) v += bpF[st]! * bw;
+        else if (st >= 1) v += bpF[pb + st - 1]! * bpW0[st - 1]! * bw;
+      }
+      bpF[base + i] = v;
+    }
+  }
+  const total = bpF[k * W1 + L]!;
+  if (!(total > 0)) return false;
+  bpB[k * W2 + L] = 1;
+  for (let i = L - 1; i >= 0; i--) bpB[k * W2 + i] = bpB[k * W2 + i + 1]! * bpW0[i]!;
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j]!;
+    const base = j * W2;
+    const nb = (j + 1) * W2;
+    bpB[base + L] = 0;
+    let bw = 1;
+    for (let i = L - 1; i >= 0; i--) {
+      let v = bpW0[i]! * bpB[base + i + 1]!;
+      const e = i + len;
+      if (e <= L) {
+        if (e === L || bpW1[e] === 0 || bw === 0) { bw = 1; for (let t = i; t < e; t++) bw *= bpW1[t]!; }
+        else bw = bw * bpW1[i]! / bpW1[e]!;
+        if (j === k - 1) v += bw * bpB[k * W2 + e]!;
+        else if (e < L) v += bw * bpW0[e]! * bpB[nb + e + 1]!;
+      }
+      bpB[base + i] = v;
+    }
+  }
+  for (let i = 0; i < L; i++) out[i] = 0;
+  for (let j = 0; j < k; j++) {
+    const len = clue[j]!;
+    let bw = 1;
+    for (let st = 0; st + len <= L; st++) {
+      if (st === 0 || bpW1[st - 1] === 0 || bw === 0) { bw = 1; for (let t = st; t < st + len; t++) bw *= bpW1[t]!; }
+      else bw = bw * bpW1[st + len - 1]! / bpW1[st - 1]!;
+      if (bw === 0) continue;
+      const left = j === 0 ? bpF[st]! : st >= 1 ? bpF[j * W1 + st - 1]! * bpW0[st - 1]! : 0;
+      if (left === 0) continue;
+      const e = st + len;
+      const right = j === k - 1 ? bpB[k * W2 + e]! : e < L ? bpW0[e]! * bpB[(j + 1) * W2 + e + 1]! : 0;
+      if (right === 0) continue;
+      const wgt = (left * bw * right) / total;
+      for (let t = st; t < e; t++) out[t] = out[t]! + wgt;
+    }
+  }
+  return true;
+}
+
+// Run BP on solver s (its grid holds fixed cells). Returns beliefs (log-odds per cell) or null on contradiction.
+// Work is charged to s.work (2 per line marginal). Iterates until maxDelta < 1e-4 or the work cap is hit.
+function bpBeliefs(s: Solver, workCap: number, maxIters: number, damp: number, initMsg?: Float64Array): Float64Array | null {
+  const p = s.p;
+  const N = p.w * p.h;
+  const msgR = new Float64Array(N);
+  const msgC = new Float64Array(N);
+  if (initMsg) { msgR.set(initMsg); }
+  for (let iter = 0; iter < maxIters; iter++) {
+    let maxDelta = 0;
+    for (let y = 0; y < p.h; y++) {
+      const idx = s.lineCells[y]!;
+      for (let i = 0; i < p.w; i++) bpCav[i] = msgC[idx[i]!]!;
+      s.work += 2;
+      if (!bpLineMarginals(s, y, bpCav, bpMarg)) return null;
+      for (let i = 0; i < p.w; i++) {
+        const c = idx[i]!;
+        if (s.grid[c] !== UNK) continue;
+        const pr = Math.min(0.999999, Math.max(1e-6, bpMarg[i]!));
+        const nm = Math.log(pr / (1 - pr)) - bpCav[i]!;
+        const d = nm - msgR[c]!;
+        msgR[c] = msgR[c]! + damp * d;
+        if (Math.abs(d) > maxDelta) maxDelta = Math.abs(d);
+      }
+      if (s.work > workCap) break;
+    }
+    if (s.work > workCap) break;
+    for (let x = 0; x < p.w; x++) {
+      const line = p.h + x;
+      const idx = s.lineCells[line]!;
+      for (let i = 0; i < p.h; i++) bpCav[i] = msgR[idx[i]!]!;
+      s.work += 2;
+      if (!bpLineMarginals(s, line, bpCav, bpMarg)) return null;
+      for (let i = 0; i < p.h; i++) {
+        const c = idx[i]!;
+        if (s.grid[c] !== UNK) continue;
+        const pr = Math.min(0.999999, Math.max(1e-6, bpMarg[i]!));
+        const nm = Math.log(pr / (1 - pr)) - bpCav[i]!;
+        const d = nm - msgC[c]!;
+        msgC[c] = msgC[c]! + damp * d;
+        if (Math.abs(d) > maxDelta) maxDelta = Math.abs(d);
+      }
+      if (s.work > workCap) break;
+    }
+    if (maxDelta < 2e-3) break;
+    if (s.work > workCap) break;
+  }
+  const belief = new Float64Array(N);
+  for (let c = 0; c < N; c++) belief[c] = msgR[c]! + msgC[c]!;
+  return belief;
+}
+
+// ---- CDCL hybrid: line-DP propagation with explanation reasons + nogood learning ----
+// Line solver with DP tables retained for explanations (fwd/bwd globals from solveLine are reused).
+function solveLineE(cells: Int8Array, L: number, clue: number[], out: Int8Array): boolean {
+  return solveLine(cells, L, clue, out);
+}
+
+interface LineEntry {
+  pat: Int8Array;
+  ok: boolean;
+  out: Int8Array;
+  reasons: (number[] | null)[] | null;
+  conflictReason: number[] | null;
+  line: number;
+  memoF: (number[] | null)[] | null;
+  memoB: (number[] | null)[] | null;
+}
+
+let curCells: Int8Array = new Int8Array(0);
+let curL = 0;
+let curClue: number[] = [];
+let curK = 0;
+let curW1 = 0;
+let curW2 = 0;
+let memoF: (number[] | null)[] | null = null;
+let memoB: (number[] | null)[] | null = null;
+
+function setCur(cells: Int8Array, L: number, clue: number[]): void {
+  curCells = cells;
+  curL = L;
+  curClue = clue;
+  curK = clue.length;
+  curW1 = L + 1;
+  curW2 = L + 2;
+}
+
+function unionArr(a: number[], b: number[]): number[] {
+  if (!a.length) return b;
+  if (!b.length) return a;
+  const set = new Set(a);
+  for (const x of b) set.add(x);
+  return [...set];
+}
+
+function explainFwd(j: number, i: number): number[] {
+  const key = j * curW1 + i;
+  const hit = memoF![key];
+  if (hit) return hit;
+  let w: number[] = [];
+  if (j === 0) {
+    for (let t = 0; t < i; t++) if (curCells[t] === FIL) { w = [t]; break; }
+  } else if (i === 0) {
+    w = [];
+  } else {
+    const len = curClue[j - 1]!;
+    const wSkip = curCells[i - 1] === FIL ? [i - 1] : explainFwd(j, i - 1);
+    const st = i - len;
+    let wPlace: number[];
+    if (st < 0) wPlace = [];
+    else {
+      let empPos = -1;
+      for (let t = st; t < i; t++) if (curCells[t] === EMP) { empPos = t; break; }
+      if (empPos >= 0) wPlace = [empPos];
+      else if (j - 1 === 0) wPlace = explainFwd(0, st);
+      else if (st === 0) wPlace = [];
+      else if (curCells[st - 1] === FIL) wPlace = [st - 1];
+      else wPlace = explainFwd(j - 1, st - 1);
+    }
+    w = unionArr(wSkip, wPlace);
+  }
+  memoF![key] = w;
+  return w;
+}
+
+function explainBwd(j: number, i: number): number[] {
+  const key = j * curW2 + i;
+  const hit = memoB![key];
+  if (hit) return hit;
+  let w: number[] = [];
+  if (j === curK) {
+    for (let t = i; t < curL; t++) if (curCells[t] === FIL) { w = [t]; break; }
+  } else if (i === curL) {
+    w = [];
+  } else {
+    const len = curClue[j]!;
+    const wSkip = curCells[i] === FIL ? [i] : explainBwd(j, i + 1);
+    const e = i + len;
+    let wPlace: number[];
+    if (e > curL) wPlace = [];
+    else {
+      let empPos = -1;
+      for (let t = i; t < e; t++) if (curCells[t] === EMP) { empPos = t; break; }
+      if (empPos >= 0) wPlace = [empPos];
+      else if (j === curK - 1) wPlace = explainBwd(curK, e);
+      else if (e === curL) wPlace = [];
+      else if (curCells[e] === FIL) wPlace = [e];
+      else wPlace = explainBwd(j + 1, e + 1);
+    }
+    w = unionArr(wSkip, wPlace);
+  }
+  memoB![key] = w;
+  return w;
+}
+
+function explainStartInfeasible(j: number, st: number): number[] {
+  const len = curClue[j]!;
+  const e = st + len;
+  let empPos = -1;
+  for (let t = st; t < e; t++) if (curCells[t] === EMP) { empPos = t; break; }
+  if (empPos >= 0) return [empPos];
+  const leftOk = j === 0 ? fwd[st] === 1 : st >= 1 && curCells[st - 1] !== FIL && fwd[j * curW1 + st - 1] === 1;
+  const rightOk = j === curK - 1 ? bwd[curK * curW2 + e] === 1 : e < curL && curCells[e] !== FIL && bwd[(j + 1) * curW2 + e + 1] === 1;
+  const leftW = (): number[] => {
+    if (j === 0) return explainFwd(0, st);
+    if (st === 0) return [];
+    if (curCells[st - 1] === FIL) return [st - 1];
+    return explainFwd(j, st - 1);
+  };
+  const rightW = (): number[] => {
+    if (j === curK - 1) return explainBwd(curK, e);
+    if (e >= curL) return [];
+    if (curCells[e] === FIL) return [e];
+    return explainBwd(j + 1, e + 1);
+  };
+  if (!leftOk && !rightOk) { const wl = leftW(); const wr = rightW(); return wl.length <= wr.length ? wl : wr; }
+  if (!leftOk) return leftW();
+  if (!rightOk) return rightW();
+  return [];
+}
+
+function explainForced(cPos: number, v: number): number[] {
+  if (v === FIL) {
+    let w: number[] = [];
+    for (let j = 0; j <= curK; j++) {
+      const f0 = fwd[j * curW1 + cPos] !== 1;
+      const b0 = bwd[j * curW2 + cPos + 1] !== 1;
+      if (f0 && b0) { const wf = explainFwd(j, cPos); const wb = explainBwd(j, cPos + 1); w = unionArr(w, wf.length <= wb.length ? wf : wb); }
+      else if (f0) w = unionArr(w, explainFwd(j, cPos));
+      else w = unionArr(w, explainBwd(j, cPos + 1));
+    }
+    return w;
+  }
+  let w: number[] = [];
+  for (let j = 0; j < curK; j++) {
+    const len = curClue[j]!;
+    for (let st = Math.max(0, cPos - len + 1); st <= cPos && st + len <= curL; st++) {
+      w = unionArr(w, explainStartInfeasible(j, st));
+    }
+  }
+  return w;
+}
+
+class Cdcl {
+  s: Solver;
+  N: number;
+  lineCache = new Map<number, LineEntry>();
+  reasonStart: Int32Array;
+  reasonLen: Int32Array;
+  reasonData: number[] = [];
+  reasonEntry: (LineEntry | null)[];
+  reasonPos: Int32Array;
+  level: Int32Array;
+  trailPosOf: Int32Array;
+  trailLim: number[] = [];
+  decisionLevel = 0;
+  cStart: number[] = [];
+  cLen: number[] = [];
+  cLbd: number[] = [];
+  cDeleted: number[] = [];
+  cData: number[] = [];
+  watchers: number[][];
+  learnt: number[] = [];
+  reasonNogood: Int32Array;
+  nogoodQhead = 0;
+  activity: Float64Array;
+  polarity: Int8Array;
+  heap: number[] = [];
+  inHeap: Uint8Array;
+  heapPos: Int32Array;
+  varInc = 1;
+  seen: Uint8Array;
+  conflicts = 0;
+  decisions = 0;
+  restarts = 0;
+  lastRestart = 0;
+  sinceReduce = 0;
+
+  constructor(s: Solver, belief: Float64Array) {
+    this.s = s;
+    this.N = s.p.w * s.p.h;
+    const N = this.N;
+    this.reasonStart = new Int32Array(N + 1).fill(-1);
+    this.reasonLen = new Int32Array(N + 1);
+    this.reasonEntry = new Array<LineEntry | null>(N + 1).fill(null);
+    this.reasonPos = new Int32Array(N + 1).fill(-1);
+    this.level = new Int32Array(N);
+    this.trailPosOf = new Int32Array(N).fill(-1);
+    this.watchers = Array.from({ length: N * 2 }, () => []);
+    this.reasonNogood = new Int32Array(N).fill(-1);
+    this.activity = new Float64Array(N);
+    this.polarity = new Int8Array(N);
+    this.inHeap = new Uint8Array(N);
+    this.heapPos = new Int32Array(N);
+    this.seen = new Uint8Array(N);
+    for (let c = 0; c < N; c++) {
+      this.polarity[c] = belief[c]! >= 0 ? 1 : -1;
+      this.activity[c] = 1 + Math.abs(belief[c]!);
+    }
+    for (let v = 0; v < N; v++) this.heapPush(v);
+  }
+
+  litTrue(c: number): number { return (c << 1) | (this.s.grid[c] === EMP ? 1 : 0); }
+  litVal(l: number): number {
+    const g = this.s.grid[l >> 1]!;
+    if (g === UNK) return 0;
+    return ((l & 1) === 0) === (g === FIL) ? 1 : -1;
+  }
+
+  lineEntryCached(line: number): LineEntry {
+    const s = this.s;
+    const L = s.lineLens[line]!;
+    const cells = s.scratchIn;
+    let hash = (line + 1) * 2654435761;
+    for (let i = 0; i < L; i++) hash = Math.imul(hash ^ (cells[i]! + 1), 16777619);
+    const hit = this.lineCache.get(hash);
+    if (hit && hit.pat.length === L) {
+      let same = true;
+      for (let i = 0; i < L; i++) if (hit.pat[i] !== cells[i]) { same = false; break; }
+      if (same) { s.work += 0.08; return hit; }
+    }
+    s.work += 1;
+    const patCopy = cells.slice(0, L);
+    const out = new Int8Array(L);
+    setCur(patCopy, L, s.lineClues[line]!);
+    const ok = solveLineE(patCopy, L, s.lineClues[line]!, out);
+    const entry: LineEntry = { pat: patCopy, ok, out, reasons: null, conflictReason: null, line, memoF: null, memoB: null };
+    if (this.lineCache.size > 60000) this.lineCache.clear();
+    this.lineCache.set(hash, entry);
+    return entry;
+  }
+
+  entryTables(entry: LineEntry): void {
+    const L = entry.pat.length;
+    setCur(entry.pat, L, this.s.lineClues[entry.line]!);
+    solveLineE(entry.pat, L, this.s.lineClues[entry.line]!, new Int8Array(L));
+    if (!entry.memoF) {
+      const kk = this.s.lineClues[entry.line]!.length;
+      entry.memoF = new Array<(number[] | null)>((kk + 1) * (L + 1)).fill(null);
+      entry.memoB = new Array<(number[] | null)>((kk + 1) * (L + 2)).fill(null);
+    }
+    memoF = entry.memoF;
+    memoB = entry.memoB;
+  }
+
+  entryCellReason(entry: LineEntry, pos: number): number[] {
+    if (!entry.reasons) entry.reasons = new Array<(number[] | null)>(entry.pat.length).fill(null);
+    const hit = entry.reasons[pos];
+    if (hit) return hit;
+    this.entryTables(entry);
+    const r = explainForced(pos, entry.out[pos]!);
+    entry.reasons[pos] = r;
+    return r;
+  }
+
+  entryConflictReason(entry: LineEntry): number[] {
+    if (entry.conflictReason) return entry.conflictReason;
+    this.entryTables(entry);
+    const r = explainFwd(curK, curL);
+    entry.conflictReason = r;
+    return r;
+  }
+
+  recordReason(tp: number, antecedents: number[]): void {
+    this.reasonEntry[tp] = null;
+    this.reasonStart[tp] = this.reasonData.length;
+    this.reasonLen[tp] = antecedents.length;
+    for (const a of antecedents) this.reasonData.push(a);
+  }
+
+  // Returns null, or a conflict descriptor.
+  linePropagate(): { contraEntry: LineEntry; contraPos?: number } | null {
+    const s = this.s;
+    while (s.qCount > 0) {
+      const line = s.queue[s.qHead]!;
+      s.qHead = (s.qHead + 1) % s.qCap;
+      s.qCount--;
+      s.inQueue[line] = 0;
+      const idx = s.lineCells[line]!;
+      const L = s.lineLens[line]!;
+      for (let i = 0; i < L; i++) s.scratchIn[i] = s.grid[idx[i]!]!;
+      const entry = this.lineEntryCached(line);
+      if (!entry.ok) return { contraEntry: entry };
+      for (let i = 0; i < L; i++) {
+        const want = entry.out[i]!;
+        if (want !== UNK && s.scratchIn[i] === UNK) {
+          const tp = s.trailLen;
+          if (!s.setCell(idx[i]!, want)) return { contraEntry: entry, contraPos: i };
+          this.level[idx[i]!] = this.decisionLevel;
+          this.trailPosOf[idx[i]!] = tp;
+          this.reasonEntry[tp] = entry;
+          this.reasonPos[tp] = i;
+          this.reasonStart[tp] = -2;
+        }
+      }
+    }
+    return null;
+  }
+
+  addNogood(lits: number[], lbd: number): number {
+    const ci = this.cStart.length;
+    this.cStart.push(this.cData.length);
+    this.cLen.push(lits.length);
+    this.cLbd.push(lbd);
+    this.cDeleted.push(0);
+    for (const l of lits) this.cData.push(l);
+    if (lits.length >= 2) { this.watchers[lits[0]!]!.push(ci); this.watchers[lits[1]!]!.push(ci); }
+    this.learnt.push(ci);
+    return ci;
+  }
+
+  nogoodPropagate(): { nogood: number } | null {
+    const s = this.s;
+    while (this.nogoodQhead < s.trailLen) {
+      const cell = s.trail[this.nogoodQhead++]!;
+      const falseLit = this.litTrue(cell) ^ 1;
+      const ws = this.watchers[falseLit]!;
+      let i = 0;
+      let j = 0;
+      while (i < ws.length) {
+        const ci = ws[i]!;
+        if (this.cDeleted[ci]) { i++; continue; }
+        const st = this.cStart[ci]!;
+        const ln = this.cLen[ci]!;
+        let w0 = this.cData[st]!;
+        let w1 = this.cData[st + 1]!;
+        if (w0 === falseLit) { this.cData[st] = w1; this.cData[st + 1] = w0; w0 = w1; w1 = falseLit; }
+        if (this.litVal(w0) === 1) { ws[j++] = ci; i++; continue; }
+        let found = false;
+        for (let t = 2; t < ln; t++) {
+          if (this.litVal(this.cData[st + t]!) !== -1) {
+            const tmp = this.cData[st + 1]!;
+            this.cData[st + 1] = this.cData[st + t]!;
+            this.cData[st + t] = tmp;
+            this.watchers[this.cData[st + 1]!]!.push(ci);
+            found = true;
+            break;
+          }
+        }
+        if (found) { i++; continue; }
+        ws[j++] = ci;
+        i++;
+        if (this.litVal(w0) === -1) {
+          this.nogoodQhead = s.trailLen;
+          while (i < ws.length) ws[j++] = ws[i++]!;
+          ws.length = j;
+          return { nogood: ci };
+        }
+        const vc = w0 >> 1;
+        const tp = s.trailLen;
+        if (!s.setCell(vc, (w0 & 1) === 0 ? FIL : EMP)) {
+          this.nogoodQhead = s.trailLen;
+          while (i < ws.length) ws[j++] = ws[i++]!;
+          ws.length = j;
+          return { nogood: ci };
+        }
+        this.level[vc] = this.decisionLevel;
+        this.trailPosOf[vc] = tp;
+        this.reasonNogood[vc] = ci;
+        const ants: number[] = [];
+        for (let t = 1; t < ln; t++) ants.push(this.cData[st + t]! >> 1);
+        this.recordReason(tp, ants);
+      }
+      ws.length = j;
+    }
+    return null;
+  }
+
+  propagateAll(): { contraEntry: LineEntry; contraPos?: number } | { nogood: number } | null {
+    while (true) {
+      const c1 = this.linePropagate();
+      if (c1) return c1;
+      const before = this.s.trailLen;
+      const c2 = this.nogoodPropagate();
+      if (c2) return c2;
+      if (this.s.trailLen === before) return null;
+    }
+  }
+
+  heapUp(i0: number): void {
+    const v = this.heap[i0]!;
+    let i = i0;
+    while (i > 0) {
+      const par = (i - 1) >> 1;
+      if (this.activity[this.heap[par]!]! >= this.activity[v]!) break;
+      this.heap[i] = this.heap[par]!;
+      this.heapPos[this.heap[i]!] = i;
+      i = par;
+    }
+    this.heap[i] = v;
+    this.heapPos[v] = i;
+  }
+  heapDown(i0: number): void {
+    const v = this.heap[i0]!;
+    const n = this.heap.length;
+    let i = i0;
+    while (true) {
+      const l = 2 * i + 1;
+      const r = l + 1;
+      let best = i;
+      if (l < n && this.activity[this.heap[l]!]! > this.activity[v]!) best = l;
+      if (r < n && this.activity[this.heap[r]!]! > this.activity[this.heap[best]!]!) best = r;
+      if (best === i) break;
+      this.heap[i] = this.heap[best]!;
+      this.heapPos[this.heap[i]!] = i;
+      i = best;
+    }
+    this.heap[i] = v;
+    this.heapPos[v] = i;
+  }
+  heapPush(v: number): void {
+    if (this.inHeap[v]) return;
+    this.inHeap[v] = 1;
+    this.heapPos[v] = this.heap.length;
+    this.heap.push(v);
+    this.heapUp(this.heap.length - 1);
+  }
+  heapPop(): number {
+    const top = this.heap[0]!;
+    const last = this.heap.pop()!;
+    this.inHeap[top] = 0;
+    if (this.heap.length) { this.heap[0] = last; this.heapPos[last] = 0; this.heapDown(0); }
+    return top;
+  }
+  heapUpdate(v: number): void { if (this.inHeap[v]) this.heapUp(this.heapPos[v]!); }
+  varBump(v: number): void {
+    this.activity[v] = this.activity[v]! + this.varInc;
+    this.heapUpdate(v);
+    if (this.activity[v]! > 1e100) {
+      for (let i = 0; i < this.N; i++) this.activity[i] = this.activity[i]! * 1e-100;
+      this.varInc *= 1e-100;
+    }
+  }
+
+  reasonAntecedents(tp: number): number[] {
+    const entry = this.reasonEntry[tp];
+    if (entry) {
+      const idx = this.s.lineCells[entry.line]!;
+      return this.entryCellReason(entry, this.reasonPos[tp]!).map((pos) => idx[pos]!);
+    }
+    const st = this.reasonStart[tp]!;
+    const ln = this.reasonLen[tp]!;
+    const ants: number[] = [];
+    for (let t = 0; t < ln; t++) ants.push(this.reasonData[st + t]!);
+    return ants;
+  }
+
+  reasonClauseLits(tp: number): number[] {
+    const cell = this.s.trail[tp]!;
+    const lits = [this.litTrue(cell)];
+    for (const a of this.reasonAntecedents(tp)) lits.push(this.litTrue(a) ^ 1);
+    return lits;
+  }
+
+  analyze(conflict: { contraEntry: LineEntry; contraPos?: number } | { nogood: number }): { lits: number[]; lbd: number } {
+    const s = this.s;
+    let conflLits: number[];
+    if ('nogood' in conflict) {
+      const st = this.cStart[conflict.nogood]!;
+      conflLits = this.cData.slice(st, st + this.cLen[conflict.nogood]!);
+    } else {
+      const entry = conflict.contraEntry;
+      const idx = s.lineCells[entry.line]!;
+      const ants = conflict.contraPos !== undefined ? this.entryCellReason(entry, conflict.contraPos) : this.entryConflictReason(entry);
+      conflLits = ants.map((pos) => this.litTrue(idx[pos]!) ^ 1);
+      if (conflict.contraPos !== undefined) conflLits.push(this.litTrue(idx[conflict.contraPos]!) ^ 1);
+    }
+    let curLevel = 0;
+    for (const l of conflLits) curLevel = Math.max(curLevel, this.level[l >> 1]!);
+    const out: number[] = [0];
+    let idx = s.trailLen - 1;
+    let pathC = 0;
+    let p = -1;
+    const lbdSet = new Set<number>();
+    do {
+      for (let t = p === -1 ? 0 : 1; t < conflLits.length; t++) {
+        const q = conflLits[t]!;
+        const v = q >> 1;
+        if (!this.seen[v] && this.level[v]! > 0) {
+          this.varBump(v);
+          this.seen[v] = 1;
+          lbdSet.add(this.level[v]!);
+          if (this.level[v]! >= curLevel) pathC++;
+          else out.push(q);
+        }
+      }
+      while (idx >= 0 && !this.seen[s.trail[idx]!]) idx--;
+      if (idx < 0) break;
+      p = s.trail[idx--]!;
+      this.seen[p] = 0;
+      pathC--;
+      conflLits = this.reasonStart[idx + 1] !== -1 ? this.reasonClauseLits(idx + 1) : [];
+      if (this.reasonStart[idx + 1] === -1) break;
+    } while (pathC > 0);
+    out[0] = this.litTrue(p) ^ 1;
+    for (const l of out) this.seen[l >> 1] = 0;
+    // recursive minimization
+    const inOut = new Uint8Array(this.N);
+    for (const l of out) inOut[l >> 1] = 1;
+    const seen2 = new Uint8Array(this.N);
+    const redundant = (lit0: number): boolean => {
+      const stack = [lit0];
+      const touched: number[] = [];
+      while (stack.length) {
+        const l = stack.pop()!;
+        const v = l >> 1;
+        const tp = this.trailPosOf[v]!;
+        if (tp < 0 || this.reasonStart[tp] === -1) { for (const t of touched) seen2[t] = 0; return false; }
+        const ants = this.reasonAntecedents(tp);
+        for (const a of ants) {
+          if (!seen2[a]) {
+            if (this.level[a] === 0) continue;
+            if (inOut[a]) { seen2[a] = 1; touched.push(a); }
+            else if (this.reasonStart[this.trailPosOf[a]!] !== -1) { seen2[a] = 1; touched.push(a); stack.push(this.litTrue(a)); }
+            else { for (const t2 of touched) seen2[t2] = 0; return false; }
+          }
+        }
+      }
+      for (const t of touched) seen2[t] = 0;
+      return true;
+    };
+    const minimized = [out[0]!];
+    for (let i = 1; i < out.length; i++) if (!redundant(out[i]!)) minimized.push(out[i]!);
+    return { lits: minimized, lbd: lbdSet.size };
+  }
+
+  cancelUntil(lvl: number): void {
+    if (this.decisionLevel <= lvl) return;
+    const target = this.trailLim[lvl]!;
+    const s = this.s;
+    for (let i = s.trailLen - 1; i >= target; i--) {
+      const cell = s.trail[i]!;
+      this.polarity[cell] = s.grid[cell] === FIL ? 1 : -1;
+      this.heapPush(cell);
+      this.trailPosOf[cell] = -1;
+      this.reasonNogood[cell] = -1;
+    }
+    s.undo(target);
+    this.nogoodQhead = s.trailLen;
+    this.trailLim.length = lvl;
+    this.decisionLevel = lvl;
+  }
+
+  reduceDB(): void {
+    const cand = this.learnt.filter((ci) => !this.cDeleted[ci]);
+    cand.sort((a, b) => (this.cLbd[a]! - this.cLbd[b]!) || (this.cLen[a]! - this.cLen[b]!));
+    const keep = Math.floor(cand.length / 2);
+    for (let i = keep; i < cand.length; i++) {
+      const ci = cand[i]!;
+      if (this.cLbd[ci]! <= 3) continue;
+      const v = this.cData[this.cStart[ci]!]! >> 1;
+      if (this.s.grid[v] !== UNK && this.reasonNogood[v] === ci) continue;
+      this.cDeleted[ci] = 1;
+    }
+  }
+
+  // Run CDCL until solved or work exceeds workCap. Returns 'solved' | 'unsat' | 'budget'.
+  run(workCap: number): string {
+    const s = this.s;
+    while (s.work < workCap) {
+      const conflict = this.propagateAll();
+      if (conflict) {
+        this.conflicts++;
+        this.sinceReduce++;
+        s.work += 30;
+        if (this.decisionLevel === 0) return 'unsat';
+        const { lits, lbd } = this.analyze(conflict);
+        this.varInc *= 1.0526;
+        let backLevel = 0;
+        if (lits.length > 1) {
+          let maxI = 1;
+          for (let i = 2; i < lits.length; i++) if (this.level[lits[i]! >> 1]! > this.level[lits[maxI]! >> 1]!) maxI = i;
+          const tmp = lits[1]!;
+          lits[1] = lits[maxI]!;
+          lits[maxI] = tmp;
+          backLevel = this.level[lits[1]! >> 1]!;
+        }
+        this.cancelUntil(backLevel);
+        s.work += 2 * lits.length;
+        const ci = this.addNogood(lits, lbd);
+        const vc = lits[0]! >> 1;
+        const tp = s.trailLen;
+        if (!s.setCell(vc, (lits[0]! & 1) === 0 ? FIL : EMP)) return 'unsat';
+        this.level[vc] = this.decisionLevel;
+        this.trailPosOf[vc] = tp;
+        this.reasonNogood[vc] = ci;
+        const ants: number[] = [];
+        for (let t = 1; t < lits.length; t++) ants.push(lits[t]! >> 1);
+        this.recordReason(tp, ants);
+        if (this.sinceReduce >= 1000 && this.learnt.length > 3000) { this.reduceDB(); this.sinceReduce = 0; }
+        const budget = LUBY[this.restarts % LUBY.length]! * 100;
+        if (this.conflicts - this.lastRestart >= budget) {
+          this.cancelUntil(0);
+          this.restarts++;
+          this.lastRestart = this.conflicts;
+        }
+      } else {
+        if (s.unkCount === 0) return s.verify() ? 'solved' : 'unsat';
+        let v = -1;
+        while (this.heap.length) {
+          const cand = this.heapPop();
+          if (s.grid[cand] === UNK) { v = cand; break; }
+        }
+        if (v === -1) return s.verify() ? 'solved' : 'unsat';
+        this.decisions++;
+        s.work += 1;
+        this.trailLim.push(s.trailLen);
+        this.decisionLevel++;
+        const tp = s.trailLen;
+        if (!s.setCell(v, this.polarity[v] === 1 ? FIL : EMP)) return 'unsat';
+        this.level[v] = this.decisionLevel;
+        this.trailPosOf[v] = tp;
+        this.reasonStart[tp] = -1;
+        this.reasonLen[tp] = 0;
+        this.reasonEntry[tp] = null;
+      }
+    }
+    return 'budget';
+  }
+
+  // Assign a cell as a decision (used for BP decimation batches).
+  decide(cell: number, val: number): boolean {
+    const s = this.s;
+    if (s.grid[cell] !== UNK) return s.grid[cell] === val;
+    this.trailLim.push(s.trailLen);
+    this.decisionLevel++;
+    const tp = s.trailLen;
+    if (!s.setCell(cell, val)) return false;
+    this.level[cell] = this.decisionLevel;
+    this.trailPosOf[cell] = tp;
+    this.reasonStart[tp] = -1;
+    this.reasonLen[tp] = 0;
+    this.reasonEntry[tp] = null;
+    return true;
+  }
+
+  // Re-seed phases/activity from new beliefs (keeps learnt clauses and current decisions).
+  reseed(belief: Float64Array): void {
+    for (let c = 0; c < this.N; c++) {
+      if (this.s.grid[c] === UNK) {
+        this.polarity[c] = belief[c]! >= 0 ? 1 : -1;
+        this.activity[c] = 1 + Math.abs(belief[c]!);
+      }
+    }
+    this.heap.length = 0;
+    this.inHeap.fill(0);
+    for (let v = 0; v < this.N; v++) if (this.s.grid[v] === UNK) this.heapPush(v);
+  }
+}
+
 function solvePuzzle(p: Puzzle, budget: number): { grid: Int8Array; solved: boolean; work: number } {
   const s = new Solver(p);
   s.enqueueAll();
   let r = s.propagate();
   if (r === 'contradiction') return { grid: s.grid, solved: false, work: s.work };
   if (s.unkCount === 0) return { grid: s.grid, solved: s.verify(), work: s.work };
-  // probing with growing line-unknown thresholds
-  for (const th of [12, 24, 48, Infinity]) {
-    if (s.work > budget * 0.35) break;
-    r = probe(s, Math.min(budget * 0.35, s.work + budget * 0.2), 300, th);
-    if (r === 'solved') return { grid: s.grid, solved: true, work: s.work };
-    if (r === 'contradiction') return { grid: s.grid, solved: false, work: s.work };
+  const area = p.w * p.h;
+  // Phase 1: belief propagation -> phases for CDCL.
+  const bpCap = Math.min(budget * 0.25, s.work + area * 16);
+  let belief = bpBeliefs(s, bpCap, 260, 0.5);
+  if (belief === null) return { grid: s.grid, solved: false, work: s.work };
+  // Cheap win: BP rounding already a solution?
+  {
+    const probeGrid = new Int8Array(p.w * p.h);
+    for (let c = 0; c < probeGrid.length; c++) probeGrid[c] = s.grid[c] !== UNK ? s.grid[c]! : belief[c]! >= 0 ? FIL : EMP;
+    const saved = s.grid.slice();
+    s.grid.set(probeGrid);
+    const ok = s.verify();
+    s.grid.set(saved);
+    if (ok) return { grid: probeGrid, solved: true, work: s.work };
   }
-  const rootCp = s.checkpoint();
-  // DFS with Luby restarts
-  for (let restart = 0; restart < LUBY.length; restart++) {
-    if (s.work > budget) break;
-    s.undo(rootCp);
-    const nodeBudget = LUBY[restart]! * 256;
-    r = dfs(s, budget, nodeBudget, restart === 0 ? 1 : 0, restart > 0);
-    if (r === 'solved') return { grid: s.grid, solved: true, work: s.work };
-    if (r === 'contradiction') break; // tree exhausted (should not happen for solvable puzzles)
+  // Phase 2: CDCL with BP phases; decimation rounds re-run BP on the residual.
+  const cdcl = new Cdcl(s, belief);
+  let status = cdcl.run(Math.min(budget, s.work + budget * 0.45));
+  if (status === 'solved') return { grid: s.grid, solved: true, work: s.work };
+  if (status === 'unsat') return { grid: s.grid, solved: false, work: s.work };
+  for (let round = 0; round < 3 && s.work < budget * 0.8; round++) {
+    // Decimate: decide the most confident unknown cells at their belief values.
+    const cand: number[] = [];
+    for (let c = 0; c < p.w * p.h; c++) if (s.grid[c] === UNK) cand.push(c);
+    if (!cand.length) break;
+    cand.sort((a, b) => Math.abs(belief![b]!) - Math.abs(belief![a]!));
+    const fixN = Math.min(cand.length, Math.max(20, Math.floor(cand.length * 0.08)));
+    for (let i = 0; i < fixN; i++) {
+      const c = cand[i]!;
+      cdcl.decide(c, belief![c]! >= 0 ? FIL : EMP);
+    }
+    status = cdcl.run(Math.min(budget, s.work + budget * 0.2));
+    if (status === 'solved') return { grid: s.grid, solved: true, work: s.work };
+    if (status === 'unsat') break;
+    if (s.work >= budget * 0.8) break;
+    // Re-run BP on the residual (decided cells count as fixed) and re-seed phases.
+    const nb = bpBeliefs(s, Math.min(budget * 0.85, s.work + area * 12), 220, round === 1 ? 0.35 : 0.5);
+    if (nb === null) break;
+    belief = nb;
+    cdcl.reseed(belief);
+    status = cdcl.run(Math.min(budget, s.work + budget * 0.2));
+    if (status === 'solved') return { grid: s.grid, solved: true, work: s.work };
+    if (status === 'unsat') break;
   }
-  s.undo(rootCp);
-  // final: probing + long DFS
-  if (s.work <= budget) {
-    r = probe(s, budget, 2000, Infinity);
+  // Phase 3: probing + DFS fallback with the remaining budget.
+  if (s.work < budget) {
+    cdcl.cancelUntil(0);
+    r = probe(s, Math.min(budget, s.work + budget * 0.15), 600, Infinity);
     if (r === 'solved') return { grid: s.grid, solved: true, work: s.work };
     if (r !== 'contradiction') {
-      r = dfs(s, budget, Infinity, 2, false);
-      if (r === 'solved') return { grid: s.grid, solved: true, work: s.work };
+      const rootCp = s.checkpoint();
+      for (let restart = 0; restart < LUBY.length && s.work < budget; restart++) {
+        s.undo(rootCp);
+        r = dfs(s, budget, LUBY[restart]! * 256, restart === 0 ? 1 : 0, restart > 0);
+        if (r === 'solved') return { grid: s.grid, solved: true, work: s.work };
+        if (r === 'contradiction') break;
+      }
     }
   }
-  s.undo(rootCp);
-  return { grid: s.grid, solved: false, work: s.work };
+  // Best effort: fill unknowns by BP belief sign.
+  if (belief) {
+    for (let c = 0; c < p.w * p.h; c++) if (s.grid[c] === UNK) s.grid[c] = belief[c]! >= 0 ? FIL : EMP;
+  }
+  return { grid: s.grid, solved: s.verify(), work: s.work };
 }
 
 function gridText(p: Puzzle, grid: Int8Array): string {
@@ -680,27 +1520,41 @@ for (const id of ids) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(p, new Int8Array(p.w * p.h)));
 }
-function budgetFor(p: Puzzle): number {
+const GLOBAL_WORK = 1_200_000;
+function tierBudget(p: Puzzle): number {
   const area = p.w * p.h;
-  if (area <= 900) return 400_000;
-  if (area <= 2600) return 2_000_000;
-  return 6_000_000;
+  if (area <= 900) return 80_000;
+  if (area <= 2600) return 200_000;
+  return 350_000;
 }
 const unsolved: string[] = [];
 let totalWork = 0;
-for (const id of ids) {
+const order = ids.slice().sort((a, b) => {
+  const pa = puzzles.get(a)!;
+  const pb = puzzles.get(b)!;
+  return pa.w * pa.h - pb.w * pb.h;
+});
+for (const id of order) {
   const p = puzzles.get(id)!;
-  const { grid, solved, work } = solvePuzzle(p, budgetFor(p));
+  const remaining = GLOBAL_WORK - totalWork;
+  const budget = Math.max(20_000, Math.min(tierBudget(p), remaining));
+  const { grid, solved, work } = solvePuzzle(p, budget);
   totalWork += work;
   writeFileSync(join(O, id, 'solution.txt'), gridText(p, grid));
   console.error(`${id} ${p.w}x${p.h} solved=${solved} work=${Math.round(work)}`);
   if (!solved) unsolved.push(id);
 }
-for (const id of unsolved) {
-  const p = puzzles.get(id)!;
-  const { grid, solved, work } = solvePuzzle(p, 20_000_000);
-  totalWork += work;
-  if (solved) writeFileSync(join(O, id, 'solution.txt'), gridText(p, grid));
-  console.error(`${id} phase2 solved=${solved} work=${Math.round(work)}`);
+if (unsolved.length) {
+  const totalArea = unsolved.reduce((acc, id) => acc + puzzles.get(id)!.w * puzzles.get(id)!.h, 0);
+  for (const id of unsolved) {
+    const p = puzzles.get(id)!;
+    const remaining = GLOBAL_WORK - totalWork;
+    if (remaining <= 0) break;
+    const budget = Math.max(20_000, Math.floor((remaining * p.w * p.h) / totalArea));
+    const { grid, solved, work } = solvePuzzle(p, budget);
+    totalWork += work;
+    if (solved) writeFileSync(join(O, id, 'solution.txt'), gridText(p, grid));
+    console.error(`${id} phase2 solved=${solved} work=${Math.round(work)}`);
+  }
 }
 console.error(`total work=${Math.round(totalWork)}`);
