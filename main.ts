@@ -228,6 +228,16 @@ function makeRng(seedInit: number): () => number {
   };
 }
 
+// Zobrist keys for incremental line hashing: zob[pos*3+v], UNK contributes 0.
+const zob = new Int32Array(MAXL * 3);
+{
+  const r = makeRng(987654321);
+  for (let pos = 0; pos < MAXL; pos++) {
+    zob[pos * 3 + FIL] = (r() * 4294967296) | 0;
+    zob[pos * 3 + EMP] = (r() * 4294967296) | 0;
+  }
+}
+
 interface CacheEntry { pat: Int8Array; out: Int8Array; ok: boolean; }
 
 class Solver {
@@ -244,6 +254,7 @@ class Solver {
   work = 0;
   unkCount: number;
   lineUnk: Int32Array;
+  lineHash: Int32Array;
   lineCells: Int32Array[] = [];
   lineClues: number[][] = [];
   lineLens: number[] = [];
@@ -272,6 +283,8 @@ class Solver {
     this.inQueue = new Uint8Array(this.nLines);
     this.unkCount = N;
     this.lineUnk = new Int32Array(this.nLines);
+    this.lineHash = new Int32Array(this.nLines);
+    for (let i = 0; i < this.nLines; i++) this.lineHash[i] = Math.imul(i + 1, 2654435761);
     this.cellRow = new Int32Array(N);
     this.cellCol = new Int32Array(N);
     this.stamp = new Int32Array(N);
@@ -320,20 +333,29 @@ class Solver {
     this.grid[cell] = v;
     this.trail[this.trailLen++] = cell;
     this.unkCount--;
-    this.lineUnk[this.cellRow[cell]!]!--;
-    this.lineUnk[this.cellCol[cell]!]!--;
-    this.enqueue(this.cellRow[cell]!);
-    this.enqueue(this.cellCol[cell]!);
+    const row = this.cellRow[cell]!;
+    const col = this.cellCol[cell]!;
+    this.lineHash[row] = this.lineHash[row]! ^ zob[(cell - row * this.p.w) * 3 + v]!;
+    this.lineHash[col] = this.lineHash[col]! ^ zob[row * 3 + v]!;
+    this.lineUnk[row]!--;
+    this.lineUnk[col]!--;
+    this.enqueue(row);
+    this.enqueue(col);
     return true;
   }
   checkpoint(): number { return this.trailLen; }
   undo(cp: number): void {
     while (this.trailLen > cp) {
       const cell = this.trail[--this.trailLen]!;
+      const v = this.grid[cell]!;
+      const row = this.cellRow[cell]!;
+      const col = this.cellCol[cell]!;
+      this.lineHash[row] = this.lineHash[row]! ^ zob[(cell - row * this.p.w) * 3 + v]!;
+      this.lineHash[col] = this.lineHash[col]! ^ zob[row * 3 + v]!;
       this.grid[cell] = UNK;
       this.unkCount++;
-      this.lineUnk[this.cellRow[cell]!]!++;
-      this.lineUnk[this.cellCol[cell]!]!++;
+      this.lineUnk[row]!++;
+      this.lineUnk[col]!++;
     }
     this.qHead = 0;
     this.qTail = 0;
@@ -344,8 +366,7 @@ class Solver {
   solveLineCached(line: number): boolean {
     const L = this.lineLens[line]!;
     const cells = this.scratchIn;
-    let hash = (line + 1) * 2654435761;
-    for (let i = 0; i < L; i++) hash = Math.imul(hash ^ (cells[i]! + 1), 16777619);
+    const hash = this.lineHash[line]!;
     const hit = this.cache.get(hash);
     if (hit && hit.pat.length === L) {
       let same = true;
@@ -1057,8 +1078,7 @@ class Cdcl {
     const s = this.s;
     const L = s.lineLens[line]!;
     const cells = s.scratchIn;
-    let hash = (line + 1) * 2654435761;
-    for (let i = 0; i < L; i++) hash = Math.imul(hash ^ (cells[i]! + 1), 16777619);
+    const hash = s.lineHash[line]!;
     const hit = this.lineCache.get(hash);
     if (hit && hit.pat.length === L) {
       let same = true;
@@ -1628,6 +1648,29 @@ class Cdcl {
     return 'stuck';
   }
 
+  // Re-seed polarity/activity from a near-solution assignment (local-search best):
+  // decisions follow the assignment; cells in its violated lines get boosted activity.
+  reseedAssign(assign: Int8Array): void {
+    const s = this.s;
+    const viol = new Uint8Array(s.nLines);
+    for (let l = 0; l < s.nLines; l++) {
+      const idx = s.lineCells[l]!;
+      const L = s.lineLens[l]!;
+      for (let i = 0; i < L; i++) lsCells[i] = assign[idx[i]!]!;
+      if (lineMinFlips(lsCells, L, s.lineClues[l]!) > 0) viol[l] = 1;
+    }
+    for (let c = 0; c < this.N; c++) {
+      if (s.grid[c] !== UNK) continue;
+      this.polarity[c] = assign[c] === FIL ? 1 : -1;
+      const boost = viol[s.cellRow[c]!] || viol[s.cellCol[c]!] ? 6 : 0;
+      const seeded = 1 + boost + Math.abs(this.belief[c]!) * 0.1;
+      if (seeded > this.activity[c]!) this.activity[c] = seeded;
+    }
+    this.heap.length = 0;
+    this.inHeap.fill(0);
+    for (let v = 0; v < this.N; v++) if (s.grid[v] === UNK) this.heapPush(v);
+  }
+
   // Re-seed phases/activity from new beliefs (keeps learnt clauses and current decisions).
   reseed(belief: Float64Array): void {
     this.belief = belief;
@@ -1644,12 +1687,254 @@ class Cdcl {
   }
 }
 
+// ---- Local search repair: min-conflicts on per-line min-flip cost, seeded from BP rounding ----
+// Cost of a line = min cell flips to make it satisfy its clue (DP). Total cost 0 <=> solved.
+// Moves flip one cell in a violated line, choosing the flip with the best cost delta
+// (WalkSAT noise + tabu + restarts). All randomness from the solver's seeded RNG; work-charged.
+const lsPrev = new Float64Array(MAXL + 1);
+const lsCur = new Float64Array(MAXL + 1);
+const lsEmp = new Int16Array(MAXL + 1);
+const lsFil = new Int16Array(MAXL + 1);
+const lsCells = new Int8Array(MAXL);
+
+function lineMinFlips(cells: Int8Array, L: number, clue: number[]): number {
+  const k = clue.length;
+  for (let i = 0; i < L; i++) {
+    const c = cells[i]!;
+    lsEmp[i + 1] = lsEmp[i]! + (c === EMP ? 1 : 0);
+    lsFil[i + 1] = lsFil[i]! + (c === FIL ? 1 : 0);
+  }
+  let prev = lsPrev;
+  let cur = lsCur;
+  for (let i = 0; i <= L; i++) prev[i] = lsFil[i]!;
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1]!;
+    cur[0] = 1e9;
+    for (let i = 1; i <= L; i++) {
+      let v = cur[i - 1]! + (cells[i - 1] === FIL ? 1 : 0);
+      const st = i - len;
+      if (st >= 0) {
+        const blockCost = lsEmp[i]! - lsEmp[st]!;
+        if (j === 1) { const cand = prev[st]! + blockCost; if (cand < v) v = cand; }
+        else if (st >= 1) { const cand = prev[st - 1]! + (cells[st - 1] === FIL ? 1 : 0) + blockCost; if (cand < v) v = cand; }
+      }
+      cur[i] = v;
+    }
+    const tmp = prev; prev = cur; cur = tmp;
+  }
+  return prev[L]!;
+}
+
+class LocalSearch {
+  s: Solver;
+  belief: Float64Array;
+  cur: Int8Array;
+  lineCost: Float64Array;
+  total = 0;
+  best = Infinity;
+  bestAssign: Int8Array;
+  tabu: Int32Array;
+  move = 0;
+  sinceImprove = 0;
+  restarts = 0;
+  viol: number[] = [];
+
+  constructor(s: Solver, belief: Float64Array) {
+    this.s = s;
+    this.belief = belief;
+    const N = s.p.w * s.p.h;
+    this.cur = new Int8Array(N);
+    this.bestAssign = new Int8Array(N);
+    this.tabu = new Int32Array(N).fill(-1000);
+    this.lineCost = new Float64Array(s.nLines);
+    this.resetFromBelief(0);
+  }
+
+  lineCostOf(line: number): number {
+    const idx = this.s.lineCells[line]!;
+    const L = this.s.lineLens[line]!;
+    for (let i = 0; i < L; i++) lsCells[i] = this.cur[idx[i]!]!;
+    this.s.work += 1;
+    return lineMinFlips(lsCells, L, this.s.lineClues[line]!);
+  }
+
+  resetFromBelief(noise: number): void {
+    const s = this.s;
+    const N = s.p.w * s.p.h;
+    for (let c = 0; c < N; c++) {
+      if (s.grid[c] !== UNK) this.cur[c] = s.grid[c]!;
+      else {
+        let v = this.belief[c]! >= 0 ? FIL : EMP;
+        if (noise > 0 && s.rng() < noise) v = v === FIL ? EMP : FIL;
+        this.cur[c] = v;
+      }
+    }
+    this.total = 0;
+    for (let l = 0; l < s.nLines; l++) { this.lineCost[l] = this.lineCostOf(l); this.total += this.lineCost[l]!; }
+    if (this.total < this.best) { this.best = this.total; this.bestAssign.set(this.cur); }
+    this.sinceImprove = 0;
+  }
+
+  perturb(flips: number): void {
+    const s = this.s;
+    this.cur.set(this.bestAssign);
+    this.total = 0;
+    for (let l = 0; l < s.nLines; l++) { this.lineCost[l] = this.lineCostOf(l); this.total += this.lineCost[l]!; }
+    for (let f = 0; f < flips; f++) {
+      this.collectViol();
+      if (!this.viol.length) break;
+      const line = this.viol[Math.floor(s.rng() * this.viol.length)]!;
+      const idx = s.lineCells[line]!;
+      const L = s.lineLens[line]!;
+      for (let tries = 0; tries < 8; tries++) {
+        const c = idx[Math.floor(s.rng() * L)]!;
+        if (s.grid[c] === UNK) { this.applyFlip(c); break; }
+      }
+    }
+    this.sinceImprove = 0;
+  }
+
+  collectViol(): void {
+    this.viol.length = 0;
+    for (let l = 0; l < this.s.nLines; l++) if (this.lineCost[l]! > 0) this.viol.push(l);
+  }
+
+  applyFlip(c: number): void {
+    const s = this.s;
+    this.cur[c] = this.cur[c] === FIL ? EMP : FIL;
+    const r = s.cellRow[c]!;
+    const col = s.cellCol[c]!;
+    const nr = this.lineCostOf(r);
+    const nc = this.lineCostOf(col);
+    this.total += nr - this.lineCost[r]! + nc - this.lineCost[col]!;
+    this.lineCost[r] = nr;
+    this.lineCost[col] = nc;
+    this.tabu[c] = this.move;
+  }
+
+  // Recompute all line costs from scratch; true iff total cost is really 0.
+  checkSolved(): boolean {
+    this.total = 0;
+    for (let l = 0; l < this.s.nLines; l++) { this.lineCost[l] = this.lineCostOf(l); this.total += this.lineCost[l]!; }
+    return this.total === 0;
+  }
+
+  // Cost delta of flipping cell c (does not apply), plus a belief-guided score:
+  // flipping toward the BP-believed value scores lower (preferred on plateaus).
+  flipDelta(c: number): { delta: number; score: number } {
+    const s = this.s;
+    const r = s.cellRow[c]!;
+    const col = s.cellCol[c]!;
+    const before = this.lineCost[r]! + this.lineCost[col]!;
+    this.cur[c] = this.cur[c] === FIL ? EMP : FIL;
+    const delta = this.lineCostOf(r) + this.lineCostOf(col) - before;
+    this.cur[c] = this.cur[c] === FIL ? EMP : FIL;
+    const b = this.belief[c]!;
+    const toward = (this.cur[c] === FIL) !== (b >= 0);
+    const score = delta * 50 + (toward ? -Math.min(Math.abs(b), 6) : Math.min(Math.abs(b), 6));
+    return { delta, score };
+  }
+
+  // Best flip (by score) among UNK cells of the given lines. Returns [cell, delta, score] or null.
+  bestFlipIn(lines: number[], ignoreTabu: boolean): [number, number, number] | null {
+    const s = this.s;
+    let bestDelta = Infinity;
+    let bestScore = Infinity;
+    let bestList: number[] = [];
+    for (const line of lines) {
+      const idx = s.lineCells[line]!;
+      const L = s.lineLens[line]!;
+      for (let i = 0; i < L; i++) {
+        const c = idx[i]!;
+        if (s.grid[c] !== UNK) continue;
+        const { delta, score } = this.flipDelta(c);
+        if (!ignoreTabu && this.move - this.tabu[c]! <= 20 && this.total + delta >= this.best) continue;
+        if (score < bestScore) { bestScore = score; bestDelta = delta; bestList = [c]; }
+        else if (score === bestScore) bestList.push(c);
+      }
+    }
+    if (!bestList.length) return null;
+    return [bestList[Math.floor(s.rng() * bestList.length)]!, bestDelta, bestScore];
+  }
+
+  // At a single-flip local minimum: search a pair (a,b) with combined delta < 0.
+  // On success both flips are applied and true is returned.
+  tryPair(line: number): boolean {
+    const s = this.s;
+    const idx = s.lineCells[line]!;
+    const L = s.lineLens[line]!;
+    const cands: { c: number; delta: number; score: number }[] = [];
+    for (let i = 0; i < L; i++) {
+      const c = idx[i]!;
+      if (s.grid[c] !== UNK) continue;
+      const { delta, score } = this.flipDelta(c);
+      cands.push({ c, delta, score });
+    }
+    cands.sort((a, b) => a.score - b.score);
+    for (const { c: a, delta: da } of cands.slice(0, 5)) {
+      this.applyFlip(a);
+      const bf = this.bestFlipIn([line, s.cellRow[a]!, s.cellCol[a]!], true);
+      if (bf && da + bf[1] < 0) {
+        this.applyFlip(bf[0]);
+        return true;
+      }
+      this.applyFlip(a);
+    }
+    return false;
+  }
+
+  // Run until solved or workCap. Returns 'solved' | 'stuck'.
+  run(workCap: number): string {
+    const s = this.s;
+    if (this.total === 0 && this.checkSolved()) return 'solved';
+    while (s.work < workCap) {
+      this.move++;
+      s.work += 1;
+      this.collectViol();
+      if (!this.viol.length) { if (this.checkSolved()) return 'solved'; continue; }
+      const line = this.viol[Math.floor(s.rng() * this.viol.length)]!;
+      let moved = false;
+      if (s.rng() < 0.08) {
+        const idx = s.lineCells[line]!;
+        const L = s.lineLens[line]!;
+        const cands: number[] = [];
+        for (let i = 0; i < L; i++) if (s.grid[idx[i]!] === UNK) cands.push(idx[i]!);
+        if (!cands.length) return 'stuck';
+        this.applyFlip(cands[Math.floor(s.rng() * cands.length)]!);
+        moved = true;
+      } else {
+        const bf = this.bestFlipIn([line], false) ?? this.bestFlipIn([line], true);
+        if (!bf) return 'stuck';
+        if (bf[1] > 0 && this.tryPair(line)) {
+          moved = true;
+        } else {
+          this.applyFlip(bf[0]);
+          moved = true;
+        }
+      }
+      if (!moved) return 'stuck';
+      if (this.total === 0 && this.checkSolved()) return 'solved';
+      if (this.total < this.best) {
+        this.best = this.total;
+        this.bestAssign.set(this.cur);
+        this.sinceImprove = 0;
+      } else if (++this.sinceImprove > 1500) {
+        this.restarts++;
+        if (this.restarts % 3 !== 0) this.perturb(2 + (this.restarts % 5));
+        else this.resetFromBelief(0.03);
+      }
+    }
+    return 'stuck';
+  }
+}
+
 // Resumable per-puzzle solver: step() advances one phase slice so the set-level
 // scheduler can round-robin work across puzzles without repeating finished work.
 class PuzzleSolver {
   p: Puzzle;
   s: Solver;
   cdcl: Cdcl | null = null;
+  ls: LocalSearch | null = null;
   belief: Float64Array | null = null;
   phase = 0;
   phaseWork = 0;
@@ -1689,8 +1974,27 @@ class PuzzleSolver {
         s.grid.set(saved);
         if (ok) { s.grid.set(probeGrid); this.solved = true; this.done = true; break; }
         this.cdcl = new Cdcl(s, this.belief);
-        this.phase = 2;
+        this.ls = new LocalSearch(s, this.belief);
+        this.phase = 11;
         this.phaseWork = 0;
+      } else if (this.phase === 11) {
+        const budget = this.ls!.best <= 8 ? 400_000 : 150_000;
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, budget - this.phaseWork));
+        const before = s.work;
+        const status = this.ls!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { const savedGrid = s.grid.slice(); s.grid.set(this.ls!.cur); if (s.verify()) { s.unkCount = 0; this.solved = true; this.done = true; break; } s.grid.set(savedGrid); }
+        if (this.phaseWork >= budget) { this.cdcl!.reseedAssign(this.ls!.bestAssign); this.phase = 2; this.phaseWork = 0; }
+        break;
+      } else if (this.phase === 12) {
+        const budget = this.ls!.best <= 8 ? 300_000 : 120_000;
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, budget - this.phaseWork));
+        const before = s.work;
+        const status = this.ls!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { const savedGrid = s.grid.slice(); s.grid.set(this.ls!.cur); if (s.verify()) { s.unkCount = 0; this.solved = true; this.done = true; break; } s.grid.set(savedGrid); }
+        if (this.phaseWork >= budget) { this.cdcl!.reseedAssign(this.ls!.bestAssign); this.phase = 7; this.phaseWork = 0; }
+        break;
       } else if (this.phase === 2) {
         const cap = Math.min(sliceEnd, s.work + Math.max(0, 180_000 - this.phaseWork));
         const before = s.work;
@@ -1744,8 +2048,8 @@ class PuzzleSolver {
         // Noise-init BP variant.
         this.cdcl!.cancelUntil(0);
         const nb = bpBeliefs(s, s.work + area * 14, 350, 0.5, 0.02, 12345);
-        if (nb !== null) { this.belief = nb; this.cdcl!.reseed(nb); }
-        this.phase = 7;
+        if (nb !== null) { this.belief = nb; this.cdcl!.reseed(nb); if (this.ls) this.ls.belief = nb; else this.ls = new LocalSearch(s, nb); }
+        this.phase = 12;
         this.phaseWork = 0;
       } else if (this.phase === 7) {
         const cap = Math.min(sliceEnd, s.work + Math.max(0, 160_000 - this.phaseWork));
