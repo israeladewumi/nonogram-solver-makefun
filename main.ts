@@ -1671,6 +1671,27 @@ class Cdcl {
     for (let v = 0; v < this.N; v++) if (s.grid[v] === UNK) this.heapPush(v);
   }
 
+  // Like reseedAssign but overwrites activity (diversity attempt).
+  reseedAssignOverwrite(assign: Int8Array): void {
+    const s = this.s;
+    const viol = new Uint8Array(s.nLines);
+    for (let l = 0; l < s.nLines; l++) {
+      const idx = s.lineCells[l]!;
+      const L = s.lineLens[l]!;
+      for (let i = 0; i < L; i++) lsCells[i] = assign[idx[i]!]!;
+      if (lineMinFlips(lsCells, L, s.lineClues[l]!) > 0) viol[l] = 1;
+    }
+    for (let c = 0; c < this.N; c++) {
+      if (s.grid[c] !== UNK) continue;
+      this.polarity[c] = assign[c] === FIL ? 1 : -1;
+      const boost = viol[s.cellRow[c]!] || viol[s.cellCol[c]!] ? 6 : 0;
+      this.activity[c] = (1 + boost + Math.abs(this.belief[c]!) * 0.1) * this.varInc;
+    }
+    this.heap.length = 0;
+    this.inHeap.fill(0);
+    for (let v = 0; v < this.N; v++) if (s.grid[v] === UNK) this.heapPush(v);
+  }
+
   // Re-seed phases/activity from new beliefs (keeps learnt clauses and current decisions).
   reseed(belief: Float64Array): void {
     this.belief = belief;
@@ -2080,39 +2101,85 @@ class PuzzleSolver {
         this.phase = 11;
         this.phaseWork = 0;
       } else if (this.phase === 11) {
-        const budget = this.ls!.best <= 8 ? 400_000 : 150_000;
+        const budget = this.ls!.best <= 10 ? 700_000 : 400_000;
         const cap = Math.min(sliceEnd, s.work + Math.max(0, budget - this.phaseWork));
         const before = s.work;
         const status = this.ls!.run(cap);
         this.phaseWork += s.work - before;
         if (status === 'solved') { const savedGrid = s.grid.slice(); s.grid.set(this.ls!.cur); if (s.verify()) { s.unkCount = 0; this.solved = true; this.done = true; break; } s.grid.set(savedGrid); }
-        if (this.phaseWork >= budget) { this.cdcl!.reseedAssign(this.ls!.bestAssign); this.phase = 2; this.phaseWork = 0; }
+        if (status === 'early' || this.phaseWork >= budget) { this.cdcl!.reseedAssign(this.ls!.bestAssign); this.phase = 2; this.phaseWork = 0; }
         break;
       } else if (this.phase === 12) {
-        const budget = this.ls!.best <= 8 ? 300_000 : 120_000;
+        const budget = this.ls!.best <= 12 ? 500_000 : 300_000;
         const cap = Math.min(sliceEnd, s.work + Math.max(0, budget - this.phaseWork));
         const before = s.work;
         const status = this.ls!.run(cap);
         this.phaseWork += s.work - before;
         if (status === 'solved') { const savedGrid = s.grid.slice(); s.grid.set(this.ls!.cur); if (s.verify()) { s.unkCount = 0; this.solved = true; this.done = true; break; } s.grid.set(savedGrid); }
-        if (this.phaseWork >= budget) { this.cdcl!.reseedAssign(this.ls!.bestAssign); this.phase = 7; this.phaseWork = 0; }
+        if (status === 'early' || this.phaseWork >= budget) { this.cdcl!.reseedAssign(this.ls!.bestAssign); this.phase = 7; this.phaseWork = 0; }
         break;
       } else if (this.phase === 2) {
-        const cap = Math.min(sliceEnd, s.work + Math.max(0, 180_000 - this.phaseWork));
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, 200_000 - this.phaseWork));
         const before = s.work;
         const status = this.cdcl!.run(cap);
         this.phaseWork += s.work - before;
         if (status === 'solved') { this.solved = true; this.done = true; break; }
         if (status === 'unsat') { this.done = true; break; }
-        if (this.phaseWork >= 180_000) { this.phase = 3; this.phaseWork = 0; }
+        if (this.phaseWork >= 200_000) { this.cdcl!.cancelUntil(0); this.phase = 16; this.phaseWork = 0; }
+        break;
+      } else if (this.phase === 16) {
+        if (this.phaseWork === 0) this.ls!.perturb(3);
+        const budget = this.ls!.best <= 12 ? 500_000 : 300_000;
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, budget - this.phaseWork));
+        const before = s.work;
+        const status = this.ls!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { const savedGrid = s.grid.slice(); s.grid.set(this.ls!.cur); if (s.verify()) { s.unkCount = 0; this.solved = true; this.done = true; break; } s.grid.set(savedGrid); }
+        if (status === 'early' || this.phaseWork >= budget) { this.cdcl!.reseedAssign(this.ls!.bestAssign); this.phase = 17; this.phaseWork = 0; }
+        break;
+      } else if (this.phase === 17) {
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, 200_000 - this.phaseWork));
+        const before = s.work;
+        const status = this.cdcl!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { this.solved = true; this.done = true; break; }
+        if (status === 'unsat') { this.done = true; break; }
+        if (this.phaseWork >= 200_000) { this.phase = 3; this.phaseWork = 0; }
         break;
       } else if (this.phase === 3) {
         // Reinforced BP variant.
         this.cdcl!.cancelUntil(0);
         const nb = bpBeliefs(s, s.work + area * 16, 400, 0.5, 0.03, 7);
-        if (nb !== null) { this.belief = nb; this.cdcl!.reseed(nb); }
-        this.phase = 4;
+        if (nb !== null) { this.belief = nb; this.cdcl!.reseed(nb); this.ls!.belief = nb; this.ls!.resetFromBelief(0); this.ls!.strong = true; this.ls!.temp = 0.7; }
+        this.phase = 18;
         this.phaseWork = 0;
+      } else if (this.phase === 18) {
+        const budget = this.ls!.best <= 12 ? 500_000 : 300_000;
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, budget - this.phaseWork));
+        const before = s.work;
+        const status = this.ls!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { const savedGrid = s.grid.slice(); s.grid.set(this.ls!.cur); if (s.verify()) { s.unkCount = 0; this.solved = true; this.done = true; break; } s.grid.set(savedGrid); }
+        if (status === 'early' || this.phaseWork >= budget) { this.cdcl!.reseedAssign(this.ls!.bestAssign); this.phase = 19; this.phaseWork = 0; }
+        break;
+      } else if (this.phase === 19) {
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, 200_000 - this.phaseWork));
+        const before = s.work;
+        const status = this.cdcl!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { this.solved = true; this.done = true; break; }
+        if (status === 'unsat') { this.done = true; break; }
+        if (this.phaseWork >= 200_000) { this.cdcl!.cancelUntil(0); this.cdcl!.reseedAssignOverwrite(this.ls!.bestAssign); this.phase = 20; this.phaseWork = 0; }
+        break;
+      } else if (this.phase === 20) {
+        const cap = Math.min(sliceEnd, s.work + Math.max(0, 150_000 - this.phaseWork));
+        const before = s.work;
+        const status = this.cdcl!.run(cap);
+        this.phaseWork += s.work - before;
+        if (status === 'solved') { this.solved = true; this.done = true; break; }
+        if (status === 'unsat') { this.done = true; break; }
+        if (this.phaseWork >= 150_000) { this.phase = 4; this.phaseWork = 0; }
+        break;
       } else if (this.phase === 4) {
         const cap = Math.min(sliceEnd, s.work + Math.max(0, 160_000 - this.phaseWork));
         const before = s.work;
@@ -2150,7 +2217,7 @@ class PuzzleSolver {
         // Noise-init BP variant.
         this.cdcl!.cancelUntil(0);
         const nb = bpBeliefs(s, s.work + area * 14, 350, 0.5, 0.02, 12345);
-        if (nb !== null) { this.belief = nb; this.cdcl!.reseed(nb); if (this.ls) this.ls.belief = nb; else this.ls = new LocalSearch(s, nb); }
+        if (nb !== null) { this.belief = nb; this.cdcl!.reseed(nb); if (this.ls) { this.ls.belief = nb; this.ls.resetFromBelief(0); this.ls.strong = true; this.ls.temp = 0.7; } else this.ls = new LocalSearch(s, nb); }
         this.phase = 12;
         this.phaseWork = 0;
       } else if (this.phase === 7) {
