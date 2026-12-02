@@ -2291,7 +2291,7 @@ for (const id of ids) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(p, new Int8Array(p.w * p.h)));
 }
-const GLOBAL_WORK = 1_100_000;
+const GLOBAL_WORK = 1_300_000;
 const solvers = new Map<string, PuzzleSolver>();
 for (const id of ids) solvers.set(id, new PuzzleSolver(puzzles.get(id)!));
 const order = ids.slice().sort((a, b) => {
@@ -2301,14 +2301,20 @@ const order = ids.slice().sort((a, b) => {
 });
 let totalWork = 0;
 let active = order.slice();
+let roundCap = 120_000;
 while (active.length && totalWork < GLOBAL_WORK) {
   const next: string[] = [];
+  let steppedPromising = false;
   for (let ai = 0; ai < active.length; ai++) {
     const id = active[ai]!;
     if (totalWork >= GLOBAL_WORK) { for (let aj = ai; aj < active.length; aj++) next.push(active[aj]!); break; }
     const ps = solvers.get(id)!;
+    // Promise tier: LS close to a solution, or CDCL making real progress.
+    const promising = !ps.ls || ps.ls.best <= 12 || ps.s.unkCount < 0.35 * ps.p.w * ps.p.h;
+    if (ps.s.work >= roundCap) { next.push(id); continue; }
+    if (promising) steppedPromising = true;
     const before = ps.s.work;
-    const done = ps.step(80_000);
+    const done = ps.step(promising ? 80_000 : 20_000);
     totalWork += ps.s.work - before;
     if (done) {
       writeFileSync(join(O, id, 'solution.txt'), gridText(ps.p, ps.s.grid));
@@ -2318,6 +2324,7 @@ while (active.length && totalWork < GLOBAL_WORK) {
     }
   }
   active = next;
+  if (!steppedPromising && active.length) roundCap *= 2;
 }
 for (const id of active) {
   const ps = solvers.get(id)!;
